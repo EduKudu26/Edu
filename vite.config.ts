@@ -35,7 +35,7 @@ export default defineConfig({
       },
       workbox: {
         // Alles vorab cachen – auch Modelle und WASM –, damit die App offline läuft.
-        globPatterns: ['**/*.{js,css,html,svg,png,woff,woff2,wasm,tflite,task}'],
+        globPatterns: ['**/*.{js,mjs,css,html,svg,png,woff,woff2,wasm,tflite,task,onnx,bin}'],
         maximumFileSizeToCacheInBytes: 32 * 1024 * 1024,
         cleanupOutdatedCaches: true,
       },

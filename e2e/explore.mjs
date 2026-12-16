@@ -92,7 +92,8 @@ try {
     await page.mouse.move(h.x + (h.x - c.x) * 0.3, h.y + (h.y - c.y) * 0.3, { steps: 6 }); await page.mouse.up();
     const s1 = await state();
     check('Rahmen lässt sich am Griff vergrößern', s1.explore.target.w > tb.w * 1.1, `${tb.w.toFixed(3)} → ${s1.explore.target.w.toFixed(3)}`);
-    const cd = await page.evaluate(() => { const c = document.querySelector('.countdown'); return c && !c.hidden ? c.textContent : null; });
+    // erscheint mit dem nächsten gezeichneten Bild
+    const cd = await waitFor(() => page.evaluate(() => { const c = document.querySelector('.countdown'); return c && !c.hidden ? c.textContent : null; }), 500);
     check('Countdown nach dem Loslassen', cd === '2' || cd === '1', `zeigt ${cd}`);
     await page.waitForTimeout(1800);
   }

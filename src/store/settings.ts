@@ -19,6 +19,8 @@ export interface Settings {
   autoShutter: boolean;
   /** Beim Öffnen der Kamera direkt „Entdecken“ starten */
   autoExplore: boolean;
+  /** Szenen benennen (Glasfassade, Treppe …) – nutzt das Szenen-Modell */
+  sceneNames: boolean;
   mirrorFront: boolean;
   liveLook: string | null;
   levelInvert: boolean;
@@ -40,6 +42,7 @@ const DEFAULTS: Settings = {
   sound: true,
   autoShutter: false,
   autoExplore: true,
+  sceneNames: true,
   mirrorFront: true,
   liveLook: null,
   levelInvert: false,

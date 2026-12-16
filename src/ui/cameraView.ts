@@ -9,8 +9,10 @@ import { Ema, fillsFrame, HintStabilizer, HorizonFilter, SubjectSmoother } from 
 import { buildScene } from '../composition/scene';
 import { anchorFor, findBestCrop, scoreCrop, type Scene } from '../composition/scoring';
 import { estimateShift, estimateShiftFine, SubjectTracker, toGray } from '../composition/tracker';
-import { discover, fitZoom, type Proposal } from '../composition/discover';
+import { discover, fitZoom, sceneProposal, type DiscoverOptions, type Proposal } from '../composition/discover';
 import { lightComment } from '../composition/light';
+import { DETAIL_SCENES, pickScene, SceneSmoother, type SceneGuess } from '../composition/sceneLabels';
+import { scenes } from '../vision/sceneEngine';
 import { drawPose, matchPose, type PoseTemplate } from '../poses/library';
 import { allLooks, findLook, getRenderer, lutFor } from '../photo';
 import { ASPECTS, save, settings, type AspectId, type GridId } from '../store/settings';
@@ -118,6 +120,11 @@ export class CameraView {
   private exploreLastDetect = 0;
   private exploreLight: string | null = null;
   private exploreEmpty = '';
+  // Szenen-Namen
+  private sceneSmooth = new SceneSmoother();
+  private sceneNow: SceneGuess | null = null;
+  private sceneLast = 0;
+  private sceneChip!: HTMLElement;
   private prevGray: Float32Array | null = null;
   private prevGrayW = 0;
   private firstScan = true;
@@ -153,7 +160,8 @@ export class CameraView {
     this.countdownEl = el('div', { class: 'countdown', hidden: true });
     this.poseBadge = el('div', { class: 'pose-badge', hidden: true });
     this.exploreBar = el('div', { class: 'explore-bar', hidden: true });
-    this.finder = el('div', { class: 'finder' }, this.layer, this.overlay, this.scoreEl, this.poseBadge, this.infoEl, this.exploreBar, this.countdownEl, this.stateEl);
+    this.sceneChip = el('div', { class: 'scene-chip', hidden: true });
+    this.finder = el('div', { class: 'finder' }, this.layer, this.overlay, this.scoreEl, this.poseBadge, this.infoEl, this.sceneChip, this.exploreBar, this.countdownEl, this.stateEl);
     this.bindPointer();
 
     const top = el('header', { class: 'cam-top' },
@@ -631,6 +639,7 @@ export class CameraView {
       // Beim Entdecken reicht die schnelle Bewegungsverfolgung – keine KI pro Bild
       const t1 = performance.now();
       this.trackExplore();
+      this.maybeUpdateScene();
       if (this.pose) {
         try {
           const a = await vision.analyze(grabPixels(this.cam.video, this.cam.width, this.cam.height, 320), { objects: false, faces: false, poses: true });
@@ -654,6 +663,7 @@ export class CameraView {
         this.customTarget = { ...this.customTarget, x: this.customTarget.x + sh.x, y: this.customTarget.y + sh.y };
       }
       this.prevGray = gray; this.prevGrayW = tiny.width;
+      this.maybeUpdateScene();
       const seg = this.scanning && this.firstScan;
       const a = await vision.analyze(img, { segment: seg, objects: this.scanning, faces: this.scanning, poses: true });
       this.firstScan = false;
@@ -780,14 +790,16 @@ export class CameraView {
   private renderHints(g: Guidance) {
     // Nur neu zeichnen, wenn sich der Text ändert – sonst startet die Einblend-Animation
     // bei jeder Analyse neu und die Hinweise flackern.
-    const key = g.locked ? `ok:${settings.autoShutter}` : g.hints.map((h) => h.text).join('|');
+    const tip = this.sceneNow?.tip ?? '';
+    const key = g.locked ? `ok:${settings.autoShutter}:${tip}` : g.hints.length ? g.hints.map((h) => h.text).join('|') : `tip:${tip}`;
     if (key === this.hintKey) return;
     this.hintKey = key;
+    const tipEl = tip ? el('div', { class: 'hint tip' }, el('span', {}, tip)) : '';
     if (g.locked) {
-      this.hintsEl.replaceChildren(el('div', { class: 'hint ok' }, icon('check'), el('span', {}, settings.autoShutter ? 'Passt – löst gleich aus' : 'Passt – jetzt auslösen')));
+      this.hintsEl.replaceChildren(el('div', { class: 'hint ok' }, icon('check'), el('span', {}, settings.autoShutter ? 'Passt – löst gleich aus' : 'Passt – jetzt auslösen')), tipEl);
       return;
     }
-    if (!g.hints.length) { this.hintsEl.replaceChildren(); return; }
+    if (!g.hints.length) { this.hintsEl.replaceChildren(tipEl); return; }
     this.hintsEl.replaceChildren(...g.hints.map((h, i) =>
       el('div', { class: `hint ${i ? 'secondary' : ''}` }, h.arrow ? icon(ARROW_ICON[h.arrow]) : '', el('span', {}, h.text))));
   }
@@ -1038,17 +1050,26 @@ export class CameraView {
       if (this.explore !== ex || !this.cam.ready) return;
       ex.refHw = this.hwZoom;
       ex.shift = { x: 0, y: 0 };
+      if (settings.sceneNames) {
+        void scenes.init();
+        // Beim ersten Mal kurz auf das Szenen-Modell warten, damit die Namen gleich stimmen
+        await Promise.race([scenes.init(), new Promise((r) => setTimeout(r, 2500))]);
+      }
       const img = grabPixels(this.cam.video, this.cam.width, this.cam.height, 1280);
+      const simg = settings.sceneNames && scenes.state === 'ready' ? grabPixels(this.cam.video, this.cam.width, this.cam.height, 640) : null;
       const a = await vision.analyze(img, { objects: true, faces: true, poses: false, tiles: true });
       if (this.explore !== ex) return;
       if (a.luma < 0.1) {
         ex.phase = 'empty';
         this.exploreEmpty = 'Zu dunkel zum Suchen – mehr Licht, dann ↻';
       } else {
-        ex.proposals = discover(a, {
+        const dopts = {
           aspect: this.aspect, imgAspect: this.cam.aspect, maxZoom: this.maxZoom,
           weights: settings.weights, mode: settings.guideMode,
-        });
+        };
+        ex.proposals = discover(a, dopts);
+        if (simg) await this.nameProposals(ex.proposals, simg, a, dopts);
+        if (this.explore !== ex) return;
         // Bei Hardware-Zoom ≠ 1 sind die Koordinaten schon „Basis“ für refHw
         if (ex.proposals.length) this.selectProposal(0);
         else { ex.phase = 'empty'; this.exploreEmpty = 'Kein besonderes Motiv – schwenk weiter und tippe auf ↻'; }
@@ -1060,6 +1081,29 @@ export class CameraView {
       return;
     }
     this.renderExploreBar();
+  }
+
+  /**
+   * Szenen-Modell benennt, was die Motiv-Erkennung nicht kennt: aus „Rotes Detail“
+   * wird z. B. „Tür“, und ohne Motiv gibt es einen Vorschlag für die ganze Szene.
+   */
+  private async nameProposals(list: Proposal[], img: ImageData, a: Analysis, opts: DiscoverOptions) {
+    const unnamed = list.filter((p) => p.categories.length === 0 && p.label.endsWith('Detail') && !p.label.includes('-'));
+    const rects = [{ x: 0, y: 0, w: 1, h: 1 }, ...unnamed.map((p) => p.crop)];
+    let probs: Float32Array[] | null = null;
+    try { probs = await scenes.probs(img, rects); } catch (err) { console.warn(err); }
+    if (!probs) return;
+    const whole = this.sceneSmooth.update(probs[0]);
+    this.showScene(whole);
+    unnamed.forEach((p, i) => {
+      const g = pickScene(probs![i + 1], 0.35);
+      if (g && DETAIL_SCENES.has(g.id)) p.label = g.name;
+    });
+    // Die Szene selbst (Fassade, Treppe, Strand …) ist immer auch ein Vorschlag
+    if (whole && !list.some((p) => p.label === whole.name)) {
+      if (list.length >= 4) list.pop();
+      list.push(sceneProposal(a, opts, whole.name));
+    }
   }
 
   private selectProposal(i: number) {
@@ -1120,12 +1164,39 @@ export class CameraView {
   }
 
   /** Ruhige Statuszeile unter dem Sucher (Entdecken). */
-  private setStatus(text: string, arrow: Arrow, ok = false) {
-    const key = `ex:${ok}:${text}`;
+  private setStatus(text: string, arrow: Arrow, ok = false, tip?: string | null) {
+    const key = `ex:${ok}:${text}:${tip ?? ''}`;
     if (key === this.hintKey) return;
     this.hintKey = key;
     this.hintsEl.replaceChildren(el('div', { class: `hint ${ok ? 'ok' : ''}` },
-      ok ? icon('check') : arrow ? icon(ARROW_ICON[arrow]) : icon('explore'), el('span', {}, text)));
+      ok ? icon('check') : arrow ? icon(ARROW_ICON[arrow]) : icon('explore'), el('span', {}, text)),
+      tip ? el('div', { class: 'hint tip' }, el('span', {}, tip)) : '');
+  }
+
+  // ── Szenen-Namen ──
+
+  /** Alle ~2,5 s: Was für eine Szene ist im Sucher? (eigenes Modell, eigener Worker) */
+  private maybeUpdateScene() {
+    if (!settings.sceneNames || (!this.scanning && !this.explore)) { this.showScene(null); return; }
+    if (scenes.state === 'idle' && vision.state === 'ready') void scenes.init();
+    const now = performance.now();
+    if (scenes.state !== 'ready' || scenes.busy || this.capturing || now - this.sceneLast < 2500) return;
+    if (this.explore && this.explore.phase === 'searching') return;
+    this.sceneLast = now;
+    const img = grabPixels(this.cam.video, this.cam.width, this.cam.height, 320, this.source());
+    void scenes.probs(img).then((p) => {
+      if (!p || !this.active) return;
+      this.showScene(this.sceneSmooth.update(p[0]));
+    }).catch((err) => console.warn(err));
+  }
+
+  private showScene(s: SceneGuess | null) {
+    if (!s) { if (this.sceneNow || !this.sceneChip.hidden) { this.sceneNow = null; this.sceneChip.hidden = true; this.hintKey = ''; } return; }
+    if (this.sceneNow?.id === s.id) return;
+    this.sceneNow = s;
+    this.sceneChip.replaceChildren(el('i'), el('span', {}, s.name));
+    this.sceneChip.hidden = false;
+    this.hintKey = '';
   }
 
 
@@ -1378,7 +1449,7 @@ export class CameraView {
     if (this.exploreEdit) this.setStatus('Rahmen anpassen – loslassen zum Setzen', null);
     else if (ex.stage === 'hold') this.setStatus('Rahmen gesetzt – gleich geht’s los', null);
     else if (locked) {
-      this.setStatus(this.exploreLight ?? (settings.autoShutter ? 'Passt – löst gleich aus' : 'Passt – jetzt auslösen'), null, true);
+      this.setStatus(settings.autoShutter ? 'Passt – löst gleich aus' : 'Passt – jetzt auslösen', null, true, this.exploreLight ?? this.sceneNow?.tip);
       if (settings.autoShutter && now - this.exploreLockedSince > 900 && !this.capturing) {
         this.exploreLockedSince = Infinity;
         void this.shoot(true);
@@ -1398,6 +1469,14 @@ export class CameraView {
     let y = r.y + r.h + 8;
     if (y + h > H - 56) y = r.y - h - 8; // unten ist die Leiste
     if (y < 6) { y = clamp(r.y + 8, 6, H - h - 60); x = clamp(r.x + 8, 6, W - w - 6); }
+    // Nicht unter den Szenen-Namen oben links legen
+    if (!this.sceneChip.hidden) {
+      const cw = this.sceneChip.offsetWidth + 16, ch = this.sceneChip.offsetHeight + 16;
+      if (x < cw && y < ch) {
+        if (r.x + r.w - w - 8 > cw) x = clamp(r.x + r.w - w - 8, 6, W - w - 6);
+        else y = ch;
+      }
+    }
     ctx.fillStyle = 'rgba(26,24,20,0.72)';
     ctx.beginPath(); ctx.roundRect(x, y, w, h, 11); ctx.fill();
     ctx.fillStyle = ok ? '#5fd38d' : '#f5c518';
@@ -1504,6 +1583,8 @@ export class CameraView {
       camera: { w: this.cam.width, h: this.cam.height }, poseScore: this.poseScore,
       iou: this.rawTarget ? iou(this.rawTarget, this.source()) : 0,
       zoom: this.zoom,
+      scene: this.sceneNow?.name ?? null, sceneState: scenes.state, sceneMs: Math.round(scenes.lastMs),
+      status: this.hintsEl.textContent,
       explore: this.explore ? {
         phase: this.explore.phase, label: this.explore.label, index: this.explore.index,
         proposals: this.explore.proposals.map((p) => ({ label: p.label, zoom: Math.round(p.zoom * 100) / 100, score: p.score })),

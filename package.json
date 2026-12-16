@@ -14,7 +14,8 @@
     "test": "vitest run",
     "e2e": "node e2e/run.mjs",
     "icons": "node scripts/make-icons.mjs",
-    "e2e:explore": "node e2e/explore.mjs"
+    "e2e:explore": "node e2e/explore.mjs",
+    "e2e:scene": "node e2e/scene.mjs"
   },
   "license": "UNLICENSED",
   "devDependencies": {
@@ -27,6 +28,7 @@
     "@fontsource/caveat": "^5.3.1",
     "@fontsource/instrument-serif": "^5.3.1",
     "@fontsource/special-elite": "^5.3.1",
-    "@mediapipe/tasks-vision": "1.4.0"
+    "@mediapipe/tasks-vision": "1.4.0",
+    "onnxruntime-web": "^1.31.1"
   }
 }

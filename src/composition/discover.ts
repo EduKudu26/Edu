@@ -275,3 +275,19 @@ export function autoZoom(target: Rect, aspect: number, imgAspect: number, maxZoo
 export function viewAt(aspect: number, imgAspect: number, z: number): Rect {
   return cropAt({ x: 0.5, y: 0.5 }, aspect, imgAspect, z);
 }
+
+/**
+ * Vorschlag für die ganze Szene, wenn kein einzelnes Motiv heraussticht
+ * (z. B. eine Glasfassade oder ein Treppenhaus): der stärkste auffällige
+ * Bereich – oder die Bildmitte – schön ins Bild gesetzt.
+ */
+export function sceneProposal(a: Pick<Analysis, 'subjects' | 'horizon' | 'saliency'>, opts: DiscoverOptions, label: string): Proposal {
+  const region = a.saliency ? salientRegions(a.saliency, 1)[0] : undefined;
+  const box = region && area(region.box) > 0.04 ? region.box : { x: 0.2, y: 0.2, w: 0.6, h: 0.6 };
+  const s: Subject = { box, kind: 'saliency', label, score: 0.6 };
+  const c: Cluster = { box, members: [s], label, interest: 0.5, score: 0.6, facing: 0 };
+  const scene = sceneFor(c, a.subjects, a, opts.imgAspect);
+  const { crop, score } = composeAround(scene, opts);
+  const m = maxCrop(opts.aspect, opts.imgAspect);
+  return { crop, zoom: m.w / crop.w, label, score, rank: score / 200, subject: box, categories: [], members: 1 };
+}
