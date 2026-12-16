@@ -8,7 +8,8 @@ import { guide, TOO_DARK, type Arrow, type Guidance } from '../composition/guida
 import { Ema, fillsFrame, HintStabilizer, HorizonFilter, SubjectSmoother } from '../composition/stability';
 import { buildScene } from '../composition/scene';
 import { anchorFor, findBestCrop, scoreCrop, type Scene } from '../composition/scoring';
-import { estimateShift, SubjectTracker, toGray } from '../composition/tracker';
+import { estimateShift, estimateShiftFine, SubjectTracker, toGray } from '../composition/tracker';
+import { autoZoom, discover, fitZoom, type Proposal } from '../composition/discover';
 import { drawPose, matchPose, type PoseTemplate } from '../poses/library';
 import { allLooks, findLook, getRenderer, lutFor } from '../photo';
 import { ASPECTS, save, settings, type AspectId, type GridId } from '../store/settings';
@@ -26,6 +27,23 @@ const ASPECT_ORDER: AspectId[] = ['3:4', '1:1', '4:5', '9:16', '16:9'];
 const ARROW_ICON: Record<Exclude<Arrow, null>, IconName> = {
   left: 'arrowL', right: 'arrowR', up: 'arrowU', down: 'arrowD', in: 'zoomIn', out: 'zoomOut', 'rotate-cw': 'rotCw', 'rotate-ccw': 'rotCcw',
 };
+
+interface ExploreState {
+  phase: 'searching' | 'empty' | 'aim';
+  proposals: Proposal[];
+  index: number;
+  /** Ziel im Kamerabild bei Zoom 1 („Basis-Koordinaten“) */
+  target: Rect;
+  /** Verschiebung der Szene seit der Suche (Basis-Koordinaten) */
+  shift: Point;
+  /** Wo das Motiv selbst gerade vermutet wird (Basis-Koordinaten) */
+  subject: Rect | null;
+  /** Bezeichnung/Kategorie des Motivs für das Wiederfinden */
+  match: { label: string; categories: string[]; single: boolean } | null;
+  label: string;
+  /** Hardware-Zoom zum Zeitpunkt der Suche */
+  refHw: number;
+}
 
 export class CameraView {
   readonly root: HTMLElement;
@@ -76,6 +94,21 @@ export class CameraView {
   private scoreEma = new Ema(0.35);
   private stableHorizon: Horizon | null = null;
   private hintKey = '';
+  // Entdecken
+  private explore: ExploreState | null = null;
+  private exploreBar!: HTMLElement;
+  private exploreEdit: null | { mode: 'move' | 'resize'; start: Point; orig: Rect } = null;
+  private exploreShown: Rect | null = null;
+  private explorePrev: Float32Array | null = null;
+  private exploreRegion: Rect | null = null;
+  private exploreRegionHw = 1;
+  private exploreLocked = false;
+  private exploreLockedSince = 0;
+  private manualZoomUntil = 0;
+  private lastHwApply = 0;
+  private lastZoomRow = 0;
+  private exploreDetecting = false;
+  private exploreLastDetect = 0;
   private prevGray: Float32Array | null = null;
   private prevGrayW = 0;
   private firstScan = true;
@@ -110,7 +143,8 @@ export class CameraView {
     this.stateEl = el('div', { class: 'finder-state', hidden: true });
     this.countdownEl = el('div', { class: 'countdown', hidden: true });
     this.poseBadge = el('div', { class: 'pose-badge', hidden: true });
-    this.finder = el('div', { class: 'finder' }, this.layer, this.overlay, this.hintsEl, this.scoreEl, this.poseBadge, this.infoEl, this.countdownEl, this.stateEl);
+    this.exploreBar = el('div', { class: 'explore-bar', hidden: true });
+    this.finder = el('div', { class: 'finder' }, this.layer, this.overlay, this.hintsEl, this.scoreEl, this.poseBadge, this.infoEl, this.exploreBar, this.countdownEl, this.stateEl);
     this.bindPointer();
 
     const top = el('header', { class: 'cam-top' },
@@ -132,6 +166,7 @@ export class CameraView {
       return b;
     };
     const modes = el('div', { class: 'mode-row' },
+      mode('explore', 'explore', 'Entdecken', () => void this.toggleExplore()),
       mode('scan', 'scan', 'Scan', () => this.toggleScan()),
       mode('draw', 'draw', 'Rahmen', () => this.toggleDraw()),
       mode('pose', 'pose', 'Posen', () => this.app.openPosePicker((p) => this.setPose(p), this.pose)),
@@ -169,6 +204,7 @@ export class CameraView {
 
   leave() {
     this.active = false;
+    if (this.explore) this.endExplore(false);
     this.cam.stop();
     cancelAnimationFrame(this.raf);
     clearTimeout(this.loopTimer);
@@ -189,6 +225,7 @@ export class CameraView {
       this.customTarget = null;
       this.tracker.reset();
       this.resetStability();
+      if (this.explore) this.endExplore(false);
       this.buildZoomRow();
       this.updateTop();
       this.layout();
@@ -281,9 +318,12 @@ export class CameraView {
     this.topBtns.light.classList.toggle('on', this.light);
     this.modeBtns.scan?.setAttribute('aria-pressed', String(this.scanning));
     this.modeBtns.scan?.classList.toggle('on', this.scanning);
+    this.modeBtns.explore?.classList.toggle('on', !!this.explore);
+    this.modeBtns.explore?.setAttribute('aria-pressed', String(!!this.explore));
+    this.finder.classList.toggle('exploring', !!this.explore);
     this.modeBtns.draw?.classList.toggle('on', this.drawing || !!this.customTarget);
     this.modeBtns.pose?.classList.toggle('on', !!this.pose);
-    this.scoreEl.hidden = !this.scanning;
+    this.scoreEl.hidden = !this.scanning || !!this.explore;
     this.poseBadge.hidden = !this.pose;
     this.updateInfo();
   }
@@ -371,8 +411,13 @@ export class CameraView {
     await this.startCamera({ deviceId: l.deviceId });
   }
 
+  /** Höchster Zoom: digital bis 5×, mit Hardware-Zoom bis 10×. */
+  private get maxZoom() { return this.cam.hwZoom ? clamp(this.cam.hwZoom.max, 5, 10) : 5; }
+
+  /** Zoom durch den Nutzer – setzt den Auto-Zoom beim Entdecken kurz aus. */
   private setZoom(z: number) {
-    this.zoom = clamp(z, 1, 5);
+    this.manualZoomUntil = performance.now() + 3000;
+    this.zoom = clamp(z, 1, this.maxZoom);
     if (this.cam.hwZoom) void this.cam.setHardwareZoom(Math.min(this.zoom, this.cam.hwZoom.max)).then(() => this.positionVideo());
     this.positionVideo();
     this.buildZoomRow();
@@ -392,6 +437,7 @@ export class CameraView {
   private toggleScan() {
     unlockAudio();
     void this.ensureLevel();
+    if (!this.scanning && this.explore) this.endExplore(false);
     this.scanning = !this.scanning;
     if (this.scanning) {
       this.shownTarget = null;
@@ -456,7 +502,8 @@ export class CameraView {
       if ((e.target as HTMLElement).closest('button')) return;
       this.finder.setPointerCapture(e.pointerId);
       pts.set(e.pointerId, pos(e));
-      if (pts.size === 1) { start = pos(e); startTime = performance.now(); moved = false; }
+      if (pts.size === 1) { start = pos(e); startTime = performance.now(); moved = false; this.exploreEditStart(start); }
+      if (pts.size === 2) this.exploreEdit = null;
       if (pts.size === 2) {
         const [a, b] = [...pts.values()];
         pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
@@ -477,6 +524,7 @@ export class CameraView {
       if (!start) return;
       const p = pos(e);
       if (Math.hypot(p.x - start.x, p.y - start.y) > 8) moved = true;
+      if (this.exploreEdit) { if (moved) this.exploreEditMove(p); return; }
       if (this.drawing && moved) {
         // Rahmen im aktuellen Seitenverhältnis aufziehen
         const W = this.finder.clientWidth, H = this.finder.clientHeight;
@@ -494,6 +542,12 @@ export class CameraView {
       pts.delete(e.pointerId);
       if (pts.size > 0) return;
       const p = pos(e);
+      if (this.exploreEdit) {
+        const changed = moved;
+        this.exploreEdit = null;
+        if (changed) { vibrate(8); this.renderExploreBar(); }
+        return;
+      }
       if (this.drawing && this.dragRect) {
         const r = this.dragRect;
         this.dragRect = null;
@@ -527,6 +581,7 @@ export class CameraView {
   }
 
   private onTap(p: Point) {
+    if (this.explore && this.explore.phase === 'aim') { this.exploreTap(p); return; }
     if (!this.scanning || !this.scene) return;
     const q = this.fromView(p);
     const subs = [this.scene.primary, ...this.scene.others].filter(Boolean) as NonNullable<Scene['primary']>[];
@@ -537,7 +592,7 @@ export class CameraView {
   // ── Analyse-Schleife ──
 
   private needsAnalysis() {
-    return this.active && (this.scanning || !!this.pose);
+    return this.active && (this.scanning || !!this.pose || !!this.explore);
   }
 
   private scheduleLoop(ms: number) {
@@ -549,6 +604,19 @@ export class CameraView {
   private async loop() {
     if (!this.needsAnalysis()) { this.scheduleLoop(400); return; }
     if (!this.cam.ready || this.capturing) { this.scheduleLoop(200); return; }
+    if (this.explore && !this.scanning) {
+      // Beim Entdecken reicht die schnelle Bewegungsverfolgung – keine KI pro Bild
+      const t1 = performance.now();
+      this.trackExplore();
+      if (this.pose) {
+        try {
+          const a = await vision.analyze(grabPixels(this.cam.video, this.cam.width, this.cam.height, 320), { objects: false, faces: false, poses: true });
+          if (this.active) this.onAnalysis(a);
+        } catch { /* ignorieren */ }
+      }
+      this.scheduleLoop(Math.max(30, 110 - (performance.now() - t1)));
+      return;
+    }
     const t0 = performance.now();
     try {
       if (vision.state === 'idle' || vision.state === 'loading') {
@@ -754,6 +822,8 @@ export class CameraView {
       this.drawBrackets(ctx, r, 'rgba(255,255,255,0.7)');
     }
 
+    if (this.explore) this.drawExplore(ctx, W, H);
+
     if (this.dragRect) {
       ctx.save();
       ctx.setLineDash([8, 6]);
@@ -905,6 +975,378 @@ export class CameraView {
 
   // ── Aufnahme ──
 
+  // ── Entdecken: Motive in der Szene finden, anpeilen, automatisch zoomen ──
+
+  private async toggleExplore() {
+    unlockAudio();
+    void this.ensureLevel();
+    if (this.explore) { this.endExplore(true); return; }
+    if (this.cam.mirrored) { toast('Entdecken funktioniert mit der Rückkamera', 2200); return; }
+    if (!this.cam.ready) return;
+    if (this.scanning) this.toggleScan();
+    this.drawing = false;
+    this.customTarget = null;
+    this.tracker.reset();
+    this.setZoom(1);
+    this.manualZoomUntil = 0;
+    this.explore = {
+      phase: 'searching', proposals: [], index: 0, target: { x: 0, y: 0, w: 1, h: 1 },
+      shift: { x: 0, y: 0 }, label: '', refHw: this.hwZoom, subject: null, match: null,
+    };
+    this.updateTop();
+    await this.runDiscovery();
+  }
+
+  private async runDiscovery() {
+    const ex = this.explore;
+    if (!ex) return;
+    ex.phase = 'searching';
+    this.exploreShown = null;
+    this.exploreLocked = false;
+    if (this.zoom > 1.01) { this.setZoom(1); this.manualZoomUntil = 0; }
+    this.renderExploreBar();
+    this.setExploreHint('Suche Motive …', null);
+    try {
+      if (vision.state !== 'ready') await vision.init();
+      await new Promise((r) => setTimeout(r, 300)); // Zoom zurücksetzen lassen
+      if (this.explore !== ex || !this.cam.ready) return;
+      ex.refHw = this.hwZoom;
+      ex.shift = { x: 0, y: 0 };
+      const img = grabPixels(this.cam.video, this.cam.width, this.cam.height, 1280);
+      const a = await vision.analyze(img, { objects: true, faces: true, poses: false, tiles: true });
+      if (this.explore !== ex) return;
+      if (a.luma < 0.1) {
+        ex.phase = 'empty';
+        this.setExploreHint('Zu dunkel zum Suchen', null);
+      } else {
+        ex.proposals = discover(a, {
+          aspect: this.aspect, imgAspect: this.cam.aspect, maxZoom: this.maxZoom,
+          weights: settings.weights, mode: settings.guideMode,
+        });
+        // Bei Hardware-Zoom ≠ 1 sind die Koordinaten schon „Basis“ für refHw
+        if (ex.proposals.length) this.selectProposal(0);
+        else { ex.phase = 'empty'; this.setExploreHint('Kein besonderes Motiv – schwenk weiter und such neu', null); }
+      }
+    } catch (err) {
+      console.warn(err);
+      toast('Suche nicht möglich: ' + String((err as Error)?.message ?? err), 3000);
+      this.endExplore(false);
+      return;
+    }
+    this.renderExploreBar();
+  }
+
+  private selectProposal(i: number) {
+    const ex = this.explore;
+    if (!ex || !ex.proposals.length) return;
+    const n = ex.proposals.length;
+    ex.index = ((i % n) + n) % n;
+    const p = ex.proposals[ex.index];
+    // Vorschlag liegt dort, wo er bei der Suche war – plus die Bewegung seitdem
+    ex.target = { ...p.crop, x: p.crop.x + ex.shift.x, y: p.crop.y + ex.shift.y };
+    ex.label = p.label;
+    ex.subject = { ...p.subject, x: p.subject.x + ex.shift.x, y: p.subject.y + ex.shift.y };
+    ex.match = { label: p.label, categories: p.categories, single: p.members === 1 };
+    ex.phase = 'aim';
+    this.exploreShown = null;
+    this.exploreLocked = false;
+    this.manualZoomUntil = 0;
+    this.hintKey = '';
+    this.renderExploreBar();
+  }
+
+  private endExplore(resetZoom: boolean) {
+    this.explore = null;
+    this.exploreEdit = null;
+    this.exploreShown = null;
+    this.explorePrev = null;
+    this.exploreRegion = null;
+    this.exploreLocked = false;
+    this.exploreBar.hidden = true;
+    this.hintsEl.replaceChildren();
+    this.hintKey = '';
+    if (resetZoom) this.setZoom(1);
+    this.updateTop();
+  }
+
+  private renderExploreBar() {
+    const ex = this.explore;
+    this.exploreBar.hidden = !ex;
+    if (!ex) return;
+    const stop = (e: Event) => e.stopPropagation();
+    const btn = (ic: IconName, label: string, fn: () => void, cls = '') =>
+      el('button', { type: 'button', class: `ex-btn ${cls}`, 'aria-label': label, onclick: fn, onpointerdown: stop }, icon(ic));
+    const p = ex.phase === 'aim' ? ex.proposals[ex.index] : null;
+    const need = p ? Math.min(fitZoom(ex.target, this.aspect, this.cam.aspect), this.maxZoom) : 0;
+    const zoomTxt = p ? `${String(Math.round(need * 10) / 10).replace('.', ',')}×` : '';
+    this.exploreBar.replaceChildren(
+      btn('refresh', 'Neu suchen', () => void this.runDiscovery()),
+      el('div', { class: 'ex-label' },
+        ex.phase === 'searching' ? 'Suche …' : p ? el('span', {}, el('b', {}, ex.label), ` · ${zoomTxt}`) : 'Nichts gefunden',
+        p && ex.proposals.length > 1 ? el('small', {}, `${ex.index + 1}/${ex.proposals.length}`) : ''),
+      ex.proposals.length > 1 && ex.phase === 'aim' ? btn('arrowR', 'Nächstes Motiv', () => this.selectProposal(ex.index + 1)) : '',
+      btn('close', 'Entdecken beenden', () => this.endExplore(true), 'ghost'),
+    );
+  }
+
+  private setExploreHint(text: string, arrow: Arrow, ok = false) {
+    const key = `ex:${ok}:${text}`;
+    if (key === this.hintKey) return;
+    this.hintKey = key;
+    this.hintsEl.replaceChildren(el('div', { class: `hint ${ok ? 'ok' : ''}` },
+      ok ? icon('check') : arrow ? icon(ARROW_ICON[arrow]) : icon('explore'), el('span', {}, text)));
+  }
+
+  private get exploreScale() { return this.explore ? this.hwZoom / this.explore.refHw : 1; }
+  private baseToCam(r: Rect): Rect {
+    const k = this.exploreScale;
+    return { x: (r.x - 0.5) * k + 0.5, y: (r.y - 0.5) * k + 0.5, w: r.w * k, h: r.h * k };
+  }
+  private camToBase(r: Rect): Rect {
+    const k = this.exploreScale;
+    return { x: (r.x - 0.5) / k + 0.5, y: (r.y - 0.5) / k + 0.5, w: r.w / k, h: r.h / k };
+  }
+
+  /** Verfolgt die Szenenbewegung im sichtbaren Ausschnitt und verschiebt das Ziel mit. */
+  private trackExplore() {
+    const ex = this.explore;
+    if (!ex || ex.phase === 'searching') { this.explorePrev = null; return; }
+    const src = this.source();
+    const hw = this.hwZoom;
+    const region = this.exploreRegion && this.exploreRegionHw === hw ? this.exploreRegion : null;
+    if (region && this.explorePrev) {
+      const img = grabPixels(this.cam.video, this.cam.width, this.cam.height, 112, region);
+      const g = toGray(img);
+      if (g.length === this.explorePrev.length) {
+        const sh = estimateShiftFine(this.explorePrev, g, img.width, img.height, 7);
+        const k = this.exploreScale;
+        const dx = (sh.x * region.w) / k, dy = (sh.y * region.h) / k;
+        if (!this.exploreEdit) { ex.target.x += dx; ex.target.y += dy; }
+        if (ex.subject) { ex.subject.x += dx; ex.subject.y += dy; }
+        ex.shift.x += dx; ex.shift.y += dy;
+      }
+    }
+    // Regelmäßig mit der KI nachprüfen, wo das Motiv wirklich ist
+    if (ex.phase === 'aim' && !this.exploreEdit && !this.exploreDetecting && performance.now() - this.exploreLastDetect > 900) {
+      void this.reanchorExplore();
+    }
+    // Referenz für die nächste Runde: aktueller Ausschnitt
+    const img = grabPixels(this.cam.video, this.cam.width, this.cam.height, 112, src);
+    this.explorePrev = toGray(img);
+    this.exploreRegion = { ...src };
+    this.exploreRegionHw = hw;
+  }
+
+  /**
+   * Sucht das Motiv im sichtbaren Ausschnitt erneut und korrigiert Rahmen und
+   * Motivposition, falls die Bewegungsverfolgung etwas abgedriftet ist.
+   */
+  private async reanchorExplore() {
+    const ex = this.explore;
+    // Gruppen (mehrere Tiere) nicht an einem einzelnen Tier ausrichten
+    if (!ex || !ex.subject || !ex.match || !ex.match.single) return;
+    this.exploreDetecting = true;
+    this.exploreLastDetect = performance.now();
+    try {
+      const src = this.source();
+      const shiftBefore = { ...ex.shift };
+      const img = grabPixels(this.cam.video, this.cam.width, this.cam.height, 640, src);
+      const a = await vision.analyze(img, { objects: true, faces: true, poses: false });
+      if (this.explore !== ex || ex.phase !== 'aim' || !ex.subject || this.exploreEdit) return;
+      const pred = ex.subject;
+      const pc = { x: pred.x + pred.w / 2, y: pred.y + pred.h / 2 };
+      let best: { r: Rect; d: number } | null = null;
+      for (const d of a.subjects) {
+        const sameKind = ex.match.categories.includes(d.category ?? d.kind) || d.label === ex.match.label;
+        if (!sameKind) continue;
+        // Box vom Ausschnitt ins Kamerabild und weiter in Basis-Koordinaten
+        const cam = { x: src.x + d.box.x * src.w, y: src.y + d.box.y * src.h, w: d.box.w * src.w, h: d.box.h * src.h };
+        const r = this.camToBase(cam);
+        // Bewegung während der Erkennung berücksichtigen
+        r.x += ex.shift.x - shiftBefore.x; r.y += ex.shift.y - shiftBefore.y;
+        const dist = Math.hypot(r.x + r.w / 2 - pc.x, r.y + r.h / 2 - pc.y);
+        const size = Math.max(pred.w, pred.h);
+        const ratio = Math.max(r.w, r.h) / size;
+        if (dist > size * 1.2 || ratio < 0.4 || ratio > 2.5) continue;
+        if (!best || dist < best.d) best = { r, d: dist };
+      }
+      if (!best) return;
+      const dx = (best.r.x + best.r.w / 2 - pc.x) * 0.7, dy = (best.r.y + best.r.h / 2 - pc.y) * 0.7;
+      ex.target.x += dx; ex.target.y += dy;
+      ex.subject = { x: pred.x + dx, y: pred.y + dy, w: pred.w, h: pred.h };
+    } catch { /* nächster Versuch */ } finally {
+      this.exploreDetecting = false;
+    }
+  }
+
+  /** Zoom ohne Nutzer-Sperre setzen (Auto-Zoom), Hardware-Zoom gedrosselt. */
+  private applyAutoZoom(z: number) {
+    this.zoom = clamp(z, 1, this.maxZoom);
+    const now = performance.now();
+    if (this.cam.hwZoom && now - this.lastHwApply > 220) {
+      const want = clamp(this.zoom, this.cam.hwZoom.min, this.cam.hwZoom.max);
+      if (Math.abs(want - this.cam.hwZoomValue) / this.cam.hwZoomValue > 0.04) {
+        this.lastHwApply = now;
+        void this.cam.setHardwareZoom(want).then(() => this.positionVideo());
+      }
+    }
+    this.positionVideo();
+    if (now - this.lastZoomRow > 250) { this.lastZoomRow = now; this.buildZoomRow(); }
+  }
+
+  private drawExplore(ctx: CanvasRenderingContext2D, W: number, H: number) {
+    const ex = this.explore!;
+    const now = performance.now();
+    if (ex.phase === 'searching') {
+      // Suchlinie fährt über das Bild
+      const t = (now / 1400) % 2;
+      const y = (t < 1 ? t : 2 - t) * H;
+      const g = ctx.createLinearGradient(0, y - 40, 0, y + 2);
+      g.addColorStop(0, 'rgba(245,197,24,0)');
+      g.addColorStop(1, 'rgba(245,197,24,0.35)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, y - 40, W, 42);
+      ctx.fillStyle = '#f5c518';
+      ctx.fillRect(0, y, W, 2);
+      return;
+    }
+    if (ex.phase !== 'aim') return;
+
+    // Auto-Zoom: je genauer das Ziel in der Mitte liegt, desto weiter hinein
+    const fit = Math.min(fitZoom(ex.target, this.aspect, this.cam.aspect), this.maxZoom);
+    if (!this.exploreEdit && now > this.manualZoomUntil) {
+      const want = autoZoom(ex.target, this.aspect, this.cam.aspect, this.maxZoom);
+      const z = this.zoom + (want - this.zoom) * (want > this.zoom ? 0.06 : 0.12);
+      if (Math.abs(z - this.zoom) > 0.002) this.applyAutoZoom(z);
+    }
+
+    const s = this.source();
+    const target = this.rectToView(this.baseToCam(ex.target), s);
+    this.exploreShown = this.exploreShown && !this.exploreEdit ? lerpRect(this.exploreShown, target, 0.4) : target;
+    const r = this.exploreShown;
+    const c = { x: r.x + r.w / 2, y: r.y + r.h / 2 };
+    const mid = { x: W / 2, y: H / 2 };
+    const dist = Math.hypot(c.x - mid.x, c.y - mid.y) / Math.min(W, H);
+    const zoomOk = this.zoom >= fit * 0.9;
+    const aligned = this.exploreLocked ? dist < 0.09 && this.zoom >= fit * 0.82 : dist < 0.06 && zoomOk;
+    const inView = c.x > 0 && c.x < W && c.y > 0 && c.y < H;
+
+    this.drawTarget(ctx, r, aligned);
+    const col = aligned ? '#5fd38d' : '#f5c518';
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.4)';
+    ctx.shadowBlur = 3;
+    // Linie von der Suchermitte zum Ziel
+    if (!aligned) {
+      const end = inView ? c : edgePoint(mid, c, W, H, 18);
+      ctx.setLineDash([5, 6]);
+      ctx.strokeStyle = 'rgba(245,197,24,0.9)';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(mid.x, mid.y); ctx.lineTo(end.x, end.y); ctx.stroke();
+      ctx.setLineDash([]);
+      if (!inView) {
+        const ang = Math.atan2(c.y - mid.y, c.x - mid.x);
+        ctx.fillStyle = '#f5c518';
+        ctx.beginPath();
+        ctx.moveTo(end.x + Math.cos(ang) * 12, end.y + Math.sin(ang) * 12);
+        ctx.lineTo(end.x + Math.cos(ang + 2.5) * 10, end.y + Math.sin(ang + 2.5) * 10);
+        ctx.lineTo(end.x + Math.cos(ang - 2.5) * 10, end.y + Math.sin(ang - 2.5) * 10);
+        ctx.fill();
+      }
+      // Mittelpunkt des Suchers
+      ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(mid.x, mid.y, 7, 0, Math.PI * 2); ctx.stroke();
+    }
+    // Kreuz im Ziel
+    if (inView) {
+      const k = 9;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(c.x - k, c.y); ctx.lineTo(c.x + k, c.y);
+      ctx.moveTo(c.x, c.y - k); ctx.lineTo(c.x, c.y + k);
+      ctx.stroke();
+    }
+    // Griff zum Größe ändern
+    const hx = r.x + r.w, hy = r.y + r.h;
+    if (hx > 0 && hx < W && hy > 0 && hy < H) {
+      ctx.fillStyle = '#f5c518';
+      ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(hx, hy, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    ctx.restore();
+
+    // Einrasten
+    if (aligned && !this.exploreLocked) {
+      this.exploreLocked = true;
+      this.exploreLockedSince = now;
+      lockSound(); vibrate(20);
+    } else if (!aligned && this.exploreLocked) {
+      this.exploreLocked = false;
+    }
+    if (this.exploreEdit) {
+      this.setExploreHint('Rahmen anpassen – loslassen zum Setzen', null);
+    } else if (aligned) {
+      this.setExploreHint(settings.autoShutter ? 'Passt – löst gleich aus' : 'Passt – jetzt auslösen', null, true);
+      if (settings.autoShutter && now - this.exploreLockedSince > 900 && !this.capturing) {
+        this.exploreLockedSince = Infinity;
+        void this.shoot(true);
+      }
+    } else if (!inView || dist > 0.25) {
+      this.setExploreHint('Zum gelben Rahmen schwenken', dirArrow(c.x - mid.x, c.y - mid.y, this.cam.mirrored));
+    } else if (dist > 0.06) {
+      this.setExploreHint('Kreuz in die Mitte bringen', dirArrow(c.x - mid.x, c.y - mid.y, this.cam.mirrored));
+    } else {
+      this.setExploreHint('Zoomt heran …', 'in');
+    }
+  }
+
+  // Rahmen verschieben/vergrößern
+  private exploreEditStart(p: Point) {
+    const ex = this.explore;
+    if (!ex || ex.phase !== 'aim' || !this.exploreShown) return;
+    const r = this.exploreShown;
+    const onHandle = Math.hypot(p.x - (r.x + r.w), p.y - (r.y + r.h)) < 30;
+    const inside = p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h;
+    if (onHandle || inside) this.exploreEdit = { mode: onHandle ? 'resize' : 'move', start: p, orig: { ...r } };
+  }
+
+  private exploreEditMove(p: Point) {
+    const ex = this.explore, ed = this.exploreEdit;
+    if (!ex || !ed) return;
+    const o = ed.orig;
+    let v: Rect;
+    if (ed.mode === 'move') {
+      v = { ...o, x: o.x + p.x - ed.start.x, y: o.y + p.y - ed.start.y };
+    } else {
+      // Größe um die Mitte ändern, Seitenverhältnis bleibt
+      const c = { x: o.x + o.w / 2, y: o.y + o.h / 2 };
+      const ar = o.w / o.h;
+      const hw = clamp(Math.max(p.x - c.x, (p.y - c.y) * ar), 24, this.finder.clientWidth * 1.2);
+      v = { x: c.x - hw, y: c.y - hw / ar, w: hw * 2, h: (hw * 2) / ar };
+    }
+    this.exploreShown = v;
+    const a = this.fromView({ x: v.x, y: v.y }), b = this.fromView({ x: v.x + v.w, y: v.y + v.h });
+    const cam = rectFromPoints(a, b);
+    // nicht kleiner als der maximale Zoom erlaubt
+    const base = this.camToBase(cam);
+    const fitMax = fitZoom(base, this.aspect, this.cam.aspect);
+    if (fitMax > this.maxZoom * 1.02 && ed.mode === 'resize') return;
+    ex.target = base;
+  }
+
+  private exploreTap(p: Point) {
+    const ex = this.explore!;
+    // Tipp auf einen anderen Vorschlag → diesen wählen
+    const q = this.camToBase(rectFromPoints(this.fromView(p), this.fromView(p)));
+    const hit = ex.proposals.findIndex((pr, i) => i !== ex.index
+      && q.x >= pr.subject.x + ex.shift.x && q.x <= pr.subject.x + pr.subject.w + ex.shift.x
+      && q.y >= pr.subject.y + ex.shift.y && q.y <= pr.subject.y + pr.subject.h + ex.shift.y);
+    if (hit >= 0) this.selectProposal(hit);
+  }
+
   private async shoot(auto = false) {
     unlockAudio();
     if (this.capturing || !this.cam.ready) return;
@@ -955,6 +1397,30 @@ export class CameraView {
       primary: this.scene?.primary?.kind ?? null, vision: vision.state, visionMode: vision.mode,
       camera: { w: this.cam.width, h: this.cam.height }, poseScore: this.poseScore,
       iou: this.rawTarget ? iou(this.rawTarget, this.source()) : 0,
+      zoom: this.zoom,
+      explore: this.explore ? {
+        phase: this.explore.phase, label: this.explore.label, index: this.explore.index,
+        proposals: this.explore.proposals.map((p) => ({ label: p.label, zoom: Math.round(p.zoom * 100) / 100, score: p.score })),
+        target: this.explore.target, locked: this.exploreLocked,
+        hint: this.hintsEl.textContent,
+      } : null,
     };
   }
+}
+
+/** Punkt auf dem Weg von a nach b, der `pad` Pixel innerhalb des Rands liegt. */
+function edgePoint(a: Point, b: Point, W: number, H: number, pad: number): Point {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  let t = 1;
+  if (dx > 0) t = Math.min(t, (W - pad - a.x) / dx);
+  if (dx < 0) t = Math.min(t, (pad - a.x) / dx);
+  if (dy > 0) t = Math.min(t, (H - pad - a.y) / dy);
+  if (dy < 0) t = Math.min(t, (pad - a.y) / dy);
+  return { x: a.x + dx * t, y: a.y + dy * t };
+}
+
+/** Richtung, in die man die Kamera schwenken muss (Bildschirm-Richtung). */
+function dirArrow(dx: number, dy: number, _mirrored: boolean): Arrow {
+  if (Math.abs(dx) > Math.abs(dy)) return dx < 0 ? 'left' : 'right';
+  return dy < 0 ? 'up' : 'down';
 }

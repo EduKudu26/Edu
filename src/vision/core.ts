@@ -8,6 +8,8 @@ import type { Analysis, Landmark, Subject } from '../core/types';
 import { detectHorizon } from './horizon';
 import { computeSaliency, exposureStats } from './saliency';
 import { downsample } from './pixels';
+import { cutByTile, fromTile, mergeDetections, tileRects } from './tiles';
+import type { Rect } from '../core/geometry';
 
 export interface AnalyzeOptions {
   /** Personensegmentierung (nur beim Scan bzw. bei Fotos – kostet Zeit) */
@@ -15,6 +17,8 @@ export interface AnalyzeOptions {
   objects?: boolean;
   faces?: boolean;
   poses?: boolean;
+  /** Zusätzlich auf Bildkacheln suchen – findet kleine, weit entfernte Motive (langsamer) */
+  tiles?: boolean;
 }
 
 /** Deutsche Bezeichnungen für häufige Objektklassen */
@@ -90,23 +94,43 @@ export class VisionCore {
     });
   }
 
+  /** Objekterkennung auf einem Bild, Boxen normalisiert 0..1. */
+  private detectObjects(img: ImageData): Subject[] {
+    const out: Subject[] = [];
+    const W = img.width, H = img.height;
+    const r = this.objects!.detect(img);
+    for (const d of r.detections) {
+      const c = d.categories[0];
+      const bb = d.boundingBox;
+      if (!c || !bb || IGNORE.has(c.categoryName)) continue;
+      out.push({
+        box: { x: bb.originX / W, y: bb.originY / H, w: bb.width / W, h: bb.height / H },
+        kind: c.categoryName === 'person' ? 'person' : 'object',
+        label: LABELS[c.categoryName] ?? 'Objekt',
+        category: c.categoryName,
+        score: c.score,
+      });
+    }
+    return out;
+  }
+
   async analyze(img: ImageData, o: AnalyzeOptions = {}): Promise<Analysis> {
     const W = img.width, H = img.height;
     const subjects: Subject[] = [];
     const poses: Landmark[][] = [];
 
     if (o.objects !== false && this.objects) {
-      const r = this.objects.detect(img);
-      for (const d of r.detections) {
-        const c = d.categories[0];
-        const bb = d.boundingBox;
-        if (!c || !bb || IGNORE.has(c.categoryName)) continue;
-        subjects.push({
-          box: { x: bb.originX / W, y: bb.originY / H, w: bb.width / W, h: bb.height / H },
-          kind: c.categoryName === 'person' ? 'person' : 'object',
-          label: LABELS[c.categoryName] ?? 'Objekt',
-          score: c.score,
-        });
+      subjects.push(...this.detectObjects(img));
+      if (o.tiles) {
+        const found = [...subjects];
+        for (const t of tileRects()) {
+          for (const d of this.detectObjects(cropImage(img, t))) {
+            if (cutByTile(fromTile(d.box, t), t)) continue;
+            found.push({ ...d, box: fromTile(d.box, t) });
+          }
+        }
+        subjects.length = 0;
+        subjects.push(...mergeDetections(found));
       }
     }
     if (o.faces !== false && this.faces) {
@@ -157,4 +181,16 @@ export class VisionCore {
       luma: ex.luma, clipped: ex.clipped, time: performance.now(), personMask,
     };
   }
+}
+
+/** Schneidet einen normalisierten Bereich aus einem ImageData aus. */
+function cropImage(img: ImageData, r: Rect): ImageData {
+  const x0 = Math.round(r.x * img.width), y0 = Math.round(r.y * img.height);
+  const w = Math.max(1, Math.round(r.w * img.width)), h = Math.max(1, Math.round(r.h * img.height));
+  const out = new ImageData(w, h);
+  for (let y = 0; y < h; y++) {
+    const src = ((y0 + y) * img.width + x0) * 4;
+    out.data.set(img.data.subarray(src, src + w * 4), y * w * 4);
+  }
+  return out;
 }

@@ -7,6 +7,8 @@ export interface Subject {
   kind: SubjectKind;
   label: string;
   score: number;
+  /** Rohe Klasse des Objektdetektors (englisch, z. B. „cow“) */
+  category?: string;
   /** Blickrichtung: -1 = schaut nach links (im Bild), +1 = nach rechts, 0 = frontal/unbekannt */
   facing?: number;
 }

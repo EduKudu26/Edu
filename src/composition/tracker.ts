@@ -111,3 +111,41 @@ export function estimateShift(prev: Float32Array, next: Float32Array, w: number,
   }
   return { x: bx / w, y: by / h };
 }
+
+/**
+ * Wie estimateShift, aber mit Teilpixel-Genauigkeit (Parabel durch die
+ * Nachbarwerte des besten Versatzes) – für das Verankern kleiner Rahmen
+ * bei starkem Zoom.
+ */
+export function estimateShiftFine(prev: Float32Array, next: Float32Array, w: number, h: number, range = 6): Point {
+  const m = range + 1;
+  const cost = (dx: number, dy: number) => {
+    let s = 0, n = 0;
+    for (let y = m; y < h - m; y += 2) {
+      for (let x = m; x < w - m; x += 2) {
+        s += Math.abs(next[(y + dy) * w + (x + dx)] - prev[y * w + x]);
+        n++;
+      }
+    }
+    return n ? s / n : Infinity;
+  };
+  let best = Infinity, bx = 0, by = 0;
+  const grid = new Map<string, number>();
+  for (let dy = -range; dy <= range; dy++) {
+    for (let dx = -range; dx <= range; dx++) {
+      const c = cost(dx, dy);
+      grid.set(`${dx},${dy}`, c);
+      const v = c + 0.02 * (dx * dx + dy * dy);
+      if (v < best) { best = v; bx = dx; by = dy; }
+    }
+  }
+  const sub = (a: number | undefined, b: number, c: number | undefined) => {
+    if (a === undefined || c === undefined) return 0;
+    const d = a - 2 * b + c;
+    return d > 1e-6 ? Math.max(-0.5, Math.min(0.5, (a - c) / (2 * d))) : 0;
+  };
+  const c0 = grid.get(`${bx},${by}`)!;
+  const fx = sub(grid.get(`${bx - 1},${by}`), c0, grid.get(`${bx + 1},${by}`));
+  const fy = sub(grid.get(`${bx},${by - 1}`), c0, grid.get(`${bx},${by + 1}`));
+  return { x: (bx + fx) / w, y: (by + fy) / h };
+}

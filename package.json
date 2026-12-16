@@ -13,7 +13,8 @@
     "preview": "vite preview --host",
     "test": "vitest run",
     "e2e": "node e2e/run.mjs",
-    "icons": "node scripts/make-icons.mjs"
+    "icons": "node scripts/make-icons.mjs",
+    "e2e:explore": "node e2e/explore.mjs"
   },
   "license": "UNLICENSED",
   "devDependencies": {

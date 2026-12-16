@@ -37,6 +37,8 @@ export const icons = {
   film: I('<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 3v18M16 3v18M4 7.5h4M4 12h4M4 16.5h4M16 7.5h4M16 12h4M16 16.5h4"/>'),
   more: I('<circle cx="5.5" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="18.5" cy="12" r="1.3" fill="currentColor"/>'),
   scan: I('<path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/><circle cx="12" cy="12" r="2.2"/>'),
+  explore: I('<path d="M11 3.5l1.9 5.1 5.1 1.9-5.1 1.9L11 17.5l-1.9-5.1L4 10.5l5.1-1.9z"/><path d="M18.5 14.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8z"/>'),
+  refresh: I('<path d="M19 12a7 7 0 1 1-2.05-4.95M19 4.5V9h-4.5"/>'),
   draw: I('<rect x="5" y="6" width="14" height="12" rx="1" stroke-dasharray="2.5 2.2"/><path d="M15 16l4 4"/>'),
   pose: I('<circle cx="12" cy="4.8" r="2"/><path d="M12 7.5v6.5M12 9.5l-5-2.5M12 9.5l5-2.5M12 14l-3.5 6.5M12 14l3.5 6.5"/>'),
   photo: I('<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.8"/><path d="M21 16l-5.5-5L6 19"/>'),
