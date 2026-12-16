@@ -1,0 +1,5 @@
+node_modules
+dist
+public/mediapipe
+e2e/out
+*.log

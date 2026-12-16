@@ -1,0 +1,160 @@
+// Bildanalyse mit MediaPipe Tasks Vision – läuft im Web Worker
+// (oder als Rückfallebene im Hauptthread). Alle Modelle werden lokal geladen.
+
+import {
+  FaceDetector, FilesetResolver, ImageSegmenter, ObjectDetector, PoseLandmarker,
+} from '@mediapipe/tasks-vision';
+import type { Analysis, Landmark, Subject } from '../core/types';
+import { detectHorizon } from './horizon';
+import { computeSaliency, exposureStats } from './saliency';
+import { downsample } from './pixels';
+
+export interface AnalyzeOptions {
+  /** Personensegmentierung (nur beim Scan bzw. bei Fotos – kostet Zeit) */
+  segment?: boolean;
+  objects?: boolean;
+  faces?: boolean;
+  poses?: boolean;
+}
+
+/** Deutsche Bezeichnungen für häufige Objektklassen */
+const LABELS: Record<string, string> = {
+  person: 'Person', dog: 'Hund', cat: 'Katze', car: 'Auto', bicycle: 'Fahrrad', motorcycle: 'Motorrad',
+  bird: 'Vogel', horse: 'Pferd', boat: 'Boot', cup: 'Tasse', bottle: 'Flasche', 'wine glass': 'Glas',
+  chair: 'Stuhl', bench: 'Bank', couch: 'Sofa', 'potted plant': 'Pflanze', bowl: 'Schüssel', cake: 'Kuchen',
+  pizza: 'Pizza', donut: 'Donut', sandwich: 'Sandwich', banana: 'Banane', apple: 'Apfel', orange: 'Orange',
+  book: 'Buch', clock: 'Uhr', vase: 'Vase', umbrella: 'Schirm', handbag: 'Tasche', backpack: 'Rucksack',
+  'teddy bear': 'Teddy', laptop: 'Laptop', 'cell phone': 'Handy', bus: 'Bus', train: 'Zug', airplane: 'Flugzeug',
+  truck: 'Lkw', sheep: 'Schaf', cow: 'Kuh', elephant: 'Elefant', giraffe: 'Giraffe', surfboard: 'Surfbrett',
+  'dining table': 'Tisch', bed: 'Bett', tv: 'Fernseher', kite: 'Drachen', 'sports ball': 'Ball',
+};
+/** Klassen, die als Hauptmotiv nicht taugen (zu groß/Hintergrund) */
+const IGNORE = new Set(['dining table', 'bed', 'couch', 'bench', 'tv', 'refrigerator', 'oven', 'sink', 'toilet']);
+
+export class VisionCore {
+  private objects?: ObjectDetector;
+  private faces?: FaceDetector;
+  private pose?: PoseLandmarker;
+  private segmenter?: ImageSegmenter;
+  private fileset?: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>;
+  private base = '';
+
+  private factory: unknown = null;
+
+  /**
+   * MediaPipe lädt seinen WASM-Lader normalerweise per importScripts bzw.
+   * <script>. Wir nutzen die ES-Modul-Variante, laden sie EINMAL selbst und
+   * setzen `ModuleFactory` vor jeder Task-Erstellung neu – denn MediaPipe
+   * löscht die Variable nach jeder Nutzung, und ein erneuter import() führt
+   * das (zwischengespeicherte) Modul nicht noch einmal aus.
+   */
+  private async loadFactory(loaderPath: string) {
+    const mod = await import(/* @vite-ignore */ loaderPath);
+    this.factory = mod.default ?? (globalThis as any).ModuleFactory;
+    if (!this.factory) throw new Error('MediaPipe-Lader konnte nicht geladen werden.');
+  }
+
+  private prime() {
+    (globalThis as any).ModuleFactory = this.factory;
+  }
+
+  async init(base: string) {
+    this.base = base;
+    const fs = await FilesetResolver.forVisionTasks(base + 'mediapipe', true);
+    await this.loadFactory(fs.wasmLoaderPath);
+    // Leerer Lader-Pfad: MediaPipe überspringt dann das eigene Nachladen
+    this.fileset = { ...fs, wasmLoaderPath: '' };
+    const opt = (file: string) => ({ modelAssetPath: base + 'models/' + file, delegate: 'CPU' as const });
+    // Nacheinander erstellen (siehe loadFactory)
+    this.prime();
+    this.objects = await ObjectDetector.createFromOptions(this.fileset, {
+      baseOptions: opt('efficientdet_lite0.tflite'), runningMode: 'IMAGE', scoreThreshold: 0.35, maxResults: 8,
+    });
+    this.prime();
+    this.faces = await FaceDetector.createFromOptions(this.fileset, {
+      baseOptions: opt('blaze_face_short_range.tflite'), runningMode: 'IMAGE', minDetectionConfidence: 0.55,
+    });
+    this.prime();
+    this.pose = await PoseLandmarker.createFromOptions(this.fileset, {
+      baseOptions: opt('pose_landmarker_lite.task'), runningMode: 'IMAGE', numPoses: 3,
+      minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5,
+    });
+  }
+
+  private async ensureSegmenter() {
+    if (this.segmenter || !this.fileset) return;
+    this.prime();
+    this.segmenter = await ImageSegmenter.createFromOptions(this.fileset, {
+      baseOptions: { modelAssetPath: this.base + 'models/selfie_segmenter.tflite', delegate: 'CPU' },
+      runningMode: 'IMAGE', outputConfidenceMasks: true, outputCategoryMask: false,
+    });
+  }
+
+  async analyze(img: ImageData, o: AnalyzeOptions = {}): Promise<Analysis> {
+    const W = img.width, H = img.height;
+    const subjects: Subject[] = [];
+    const poses: Landmark[][] = [];
+
+    if (o.objects !== false && this.objects) {
+      const r = this.objects.detect(img);
+      for (const d of r.detections) {
+        const c = d.categories[0];
+        const bb = d.boundingBox;
+        if (!c || !bb || IGNORE.has(c.categoryName)) continue;
+        subjects.push({
+          box: { x: bb.originX / W, y: bb.originY / H, w: bb.width / W, h: bb.height / H },
+          kind: c.categoryName === 'person' ? 'person' : 'object',
+          label: LABELS[c.categoryName] ?? 'Objekt',
+          score: c.score,
+        });
+      }
+    }
+    if (o.faces !== false && this.faces) {
+      const r = this.faces.detect(img);
+      for (const d of r.detections) {
+        const bb = d.boundingBox;
+        if (!bb) continue;
+        const k = d.keypoints;
+        let facing = 0;
+        if (k && k.length >= 3) {
+          const eyesMid = (k[0].x + k[1].x) / 2;
+          const eyeDist = Math.max(0.01, Math.abs(k[0].x - k[1].x));
+          facing = Math.max(-1, Math.min(1, ((k[2].x - eyesMid) / eyeDist) * 2.2));
+        }
+        subjects.push({
+          box: { x: bb.originX / W, y: bb.originY / H, w: bb.width / W, h: bb.height / H },
+          kind: 'face', label: 'Gesicht', score: d.categories[0]?.score ?? 0.8, facing,
+        });
+      }
+    }
+    if (o.poses !== false && this.pose) {
+      const r = this.pose.detect(img);
+      for (const lm of r.landmarks) poses.push(lm.map((p) => ({ x: p.x, y: p.y, v: p.visibility ?? 1 })));
+    }
+
+    const small = downsample(img, 96);
+    const mid = downsample(img, 128);
+    const saliency = computeSaliency(small);
+    const horizon = detectHorizon(mid);
+    const ex = exposureStats(small);
+
+    let personMask: Analysis['personMask'] = null;
+    if (o.segment) {
+      await this.ensureSegmenter();
+      if (this.segmenter) {
+        const r = this.segmenter.segment(img);
+        const m = r.confidenceMasks?.[0];
+        if (m) {
+          personMask = { w: m.width, h: m.height, data: m.getAsFloat32Array().slice() };
+          m.close();
+        }
+        r.close?.();
+      }
+    }
+
+    return {
+      width: W, height: H, subjects, poses, horizon, saliency,
+      luma: ex.luma, clipped: ex.clipped, time: performance.now(), personMask,
+    };
+  }
+}

@@ -1,0 +1,15 @@
+import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright');
+const server = spawn('npx', ['vite', 'preview', '--port', '4180', '--strictPort'], { stdio: 'pipe' });
+await new Promise((r) => { server.stdout.on('data', (d) => String(d).includes('4180') && r()); setTimeout(r, 5000); });
+const b = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'] });
+const p = await b.newPage();
+p.on('console', (m) => console.log('[console]', m.type(), m.text().slice(0, 300)));
+p.on('pageerror', (e) => console.log('[pageerror]', String(e).slice(0, 300)));
+p.on('worker', (w) => { console.log('[worker]', w.url()); });
+await p.goto('http://localhost:4180/');
+await p.waitForTimeout(15000);
+console.log(await p.evaluate(() => JSON.stringify({ s: window.__vision.state, m: window.__vision.mode, e: window.__vision.error })));
+await b.close(); server.kill();
