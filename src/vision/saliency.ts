@@ -113,15 +113,20 @@ export function computeSaliency(img: Pixels): SaliencyMap {
   // Normalisieren und Kontrast der Karte erhöhen (quadrieren), damit
   // Hintergrund-Rauschen weniger zählt.
   for (let i = 0; i < n; i++) { const v = raw[i] / max; raw[i] = v * v; }
-  return { w, h, data: raw, integral: buildIntegral(raw, w, h) };
+  return { w, h, data: raw, integral: buildIntegral(raw, w, h), peak: max };
 }
 
 /**
  * Findet die auffälligste zusammenhängende Region und gibt ihr umschließendes
  * Rechteck zurück (oder null, wenn das Bild gleichförmig ist).
  */
+/** Mindest-Kontrast, ab dem die Auffälligkeitskarte ein Motiv liefern darf. */
+export const MIN_PEAK = 0.08;
+
 export function salientBox(map: SaliencyMap): { box: Rect; strength: number } | null {
   const { w, h, data } = map;
+  // Gleichförmiges Bild (Wand, Himmel, schwarzer Sucher): kein Motiv erfinden.
+  if (map.peak !== undefined && map.peak < MIN_PEAK) return null;
   const n = w * h;
   let mean = 0;
   for (let i = 0; i < n; i++) mean += data[i];

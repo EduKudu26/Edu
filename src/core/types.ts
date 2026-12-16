@@ -29,6 +29,8 @@ export interface SaliencyMap {
   data: Float32Array;
   /** Summierte Flächentabelle (w+1)*(h+1) für schnelle Rechtecksummen. */
   integral: Float64Array;
+  /** Stärkster Rohwert vor dem Normalisieren – klein bei gleichförmigen Bildern. */
+  peak?: number;
 }
 
 export interface Analysis {

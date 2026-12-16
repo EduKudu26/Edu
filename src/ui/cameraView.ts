@@ -3,10 +3,11 @@
 
 import { Camera, type Lens } from '../camera/camera';
 import { clamp, cropAt, iou, lerpRect, rectFromPoints, type Point, type Rect } from '../core/geometry';
-import type { Analysis, Landmark } from '../core/types';
-import { guide, type Arrow, type Guidance } from '../composition/guidance';
+import type { Analysis, Horizon, Landmark } from '../core/types';
+import { guide, TOO_DARK, type Arrow, type Guidance } from '../composition/guidance';
+import { Ema, fillsFrame, HintStabilizer, HorizonFilter, SubjectSmoother } from '../composition/stability';
 import { buildScene } from '../composition/scene';
-import { findBestCrop, scoreCrop, type Scene } from '../composition/scoring';
+import { anchorFor, findBestCrop, scoreCrop, type Scene } from '../composition/scoring';
 import { estimateShift, SubjectTracker, toGray } from '../composition/tracker';
 import { drawPose, matchPose, type PoseTemplate } from '../poses/library';
 import { allLooks, findLook, getRenderer, lutFor } from '../photo';
@@ -60,7 +61,6 @@ export class CameraView {
   private light = false;
   private capturing = false;
 
-  private analysis: Analysis | null = null;
   private scene: Scene | null = null;
   private rawTarget: Rect | null = null;
   private shownTarget: Rect | null = null;
@@ -69,6 +69,13 @@ export class CameraView {
   private currentScore = 0;
   private lockedSince = 0;
   private wasLocked = false;
+  // Beruhigung der Live-Analyse
+  private subjectSmooth = new SubjectSmoother();
+  private horizonFilter = new HorizonFilter();
+  private hintStab = new HintStabilizer();
+  private scoreEma = new Ema(0.35);
+  private stableHorizon: Horizon | null = null;
+  private hintKey = '';
   private prevGray: Float32Array | null = null;
   private prevGrayW = 0;
   private firstScan = true;
@@ -78,6 +85,10 @@ export class CameraView {
 
   constructor(private app: App) {
     this.root = this.build();
+    // iOS fragt den Bewegungssensor nur nach einem Tipp ab – also beim ersten Tipp in der Kamera.
+    const askLevel = () => { void this.ensureLevel(); };
+    this.root.addEventListener('touchend', askLevel, { once: true });
+    this.root.addEventListener('click', askLevel, { once: true });
     document.addEventListener('visibilitychange', () => {
       if (!this.active) return;
       if (document.hidden) this.cam.stop();
@@ -177,6 +188,7 @@ export class CameraView {
       this.zoom = 1;
       this.customTarget = null;
       this.tracker.reset();
+      this.resetStability();
       this.buildZoomRow();
       this.updateTop();
       this.layout();
@@ -368,8 +380,10 @@ export class CameraView {
 
   // ── Modi ──
 
+  private levelAsked = false;
   private async ensureLevel() {
-    if (this.levelState !== 'off' || !settings.showLevel) return;
+    if (this.levelState !== 'off' || !settings.showLevel || this.levelAsked) return;
+    this.levelAsked = true;
     const r = await this.level.start();
     this.levelState = r;
     if (r === 'denied') toast('Wasserwaage aus – Horizont wird aus dem Bild geschätzt', 2600);
@@ -382,6 +396,7 @@ export class CameraView {
     if (this.scanning) {
       this.shownTarget = null;
       this.firstScan = true;
+      this.resetStability();
       if (vision.state !== 'ready') toast('Bilderkennung wird geladen …', 2000);
       this.scheduleLoop(0);
     } else {
@@ -389,8 +404,21 @@ export class CameraView {
       this.customTarget = null;
       this.guidance = null;
       this.hintsEl.replaceChildren();
+      this.hintKey = '';
     }
     this.updateTop();
+  }
+
+  private resetStability() {
+    this.subjectSmooth.reset();
+    this.horizonFilter.reset();
+    this.hintStab.reset();
+    this.scoreEma.reset();
+    this.stableHorizon = null;
+    this.rawTarget = null;
+    this.shownTarget = null;
+    this.wasLocked = false;
+    this.lockedSince = 0;
   }
 
   private toggleDraw() {
@@ -552,16 +580,18 @@ export class CameraView {
     this.scheduleLoop(Math.max(30, 220 - dt));
   }
 
-  private currentTilt(a: Analysis): number | null {
+  private currentTilt(): number | null {
     if (this.level.roll !== null) return this.level.roll;
-    if (a.horizon && a.horizon.confidence > 0.55) return -a.horizon.angle;
+    // Horizont aus dem Bild nur, wenn er über mehrere Analysen stabil und fast waagerecht ist
+    if (this.stableHorizon) return -this.stableHorizon.angle;
     return null;
   }
 
   private onAnalysis(a: Analysis) {
-    this.analysis = a;
+
     const src = this.source();
-    const tilt = this.currentTilt(a);
+    this.stableHorizon = this.horizonFilter.update(a.horizon);
+    const tilt = this.currentTilt();
     const now = performance.now();
 
     if (this.pose) {
@@ -572,6 +602,19 @@ export class CameraView {
     }
     if (!this.scanning) return;
 
+    // Praktisch schwarzes Bild (z. B. während das Objektiv umschaltet): nichts bewerten.
+    if (a.luma < TOO_DARK && !this.customTarget) {
+      this.resetStability();
+      this.scene = null;
+      const g = guide({ current: src, target: src, tilt, zoom: this.zoom, mirrored: this.cam.mirrored, luma: a.luma, clipped: a.clipped, score: 0 });
+      this.guidance = g;
+      this.renderHints(g);
+      this.scoreEl.textContent = '–';
+      this.scoreEl.classList.remove('good');
+      this.updateInfo();
+      return;
+    }
+
     let scene = buildScene(a, { imgAspect: this.cam.aspect, tilt, focus: this.tracker.active ? this.tracker.box : null });
     if (this.tracker.active) {
       const subs = [scene.primary, ...scene.others].filter(Boolean) as NonNullable<Scene['primary']>[];
@@ -581,39 +624,56 @@ export class CameraView {
         scene = buildScene(a, { imgAspect: this.cam.aspect, tilt });
       }
     }
+    // Hauptmotiv über mehrere Analysen glätten, damit Rahmen und Hinweise nicht springen
+    const smoothed = this.tracker.active ? scene.primary : this.subjectSmooth.update(scene.primary);
+    if (smoothed !== scene.primary) {
+      const pose = smoothed && smoothed.kind === 'person' ? scene.pose : null;
+      scene = { ...scene, primary: smoothed, pose, anchor: smoothed ? anchorFor(smoothed, pose) : null,
+        others: scene.others.filter((o) => o !== smoothed) };
+    }
+    scene.horizon = this.stableHorizon;
     this.scene = scene;
-    this.currentScore = scoreCrop(src, scene, settings.weights, settings.guideMode).score;
+    const hasSubject = !!scene.primary || !!this.customTarget;
+    const rawScore = scoreCrop(src, scene, settings.weights, settings.guideMode).score;
+    this.currentScore = Math.round(this.scoreEma.update(rawScore));
 
-    let target: Rect;
+    let target: Rect | null;
     if (this.customTarget) {
       target = this.customTarget;
-    } else {
+    } else if (scene.primary) {
       const best = findBestCrop(scene, {
         aspect: this.aspect, current: src, minScale: 0.3, weights: settings.weights, mode: settings.guideMode,
       });
       target = best.crop;
+    } else {
+      target = null; // ohne Motiv kein gelber Rahmen
     }
     this.rawTarget = target;
 
     const p = scene.primary;
-    const touching = p ? {
+    // „Angeschnitten“ nur für echte Motive, nicht für Auffälligkeiten oder bildfüllende Dinge
+    const isBody = p && (p.kind === 'person' || p.kind === 'face');
+    const touching = p && p.kind !== 'saliency' && (isBody ? p.box.w * p.box.h < 0.6 : !fillsFrame(p)) ? {
       left: p.box.x < 0.01, right: p.box.x + p.box.w > 0.99, top: p.box.y < 0.01, bottom: p.box.y + p.box.h > 0.99,
     } : undefined;
-    const g = guide({
-      current: src, target, tilt, zoom: this.zoom, mirrored: this.cam.mirrored,
+    const raw = guide({
+      current: src, target: target ?? src, tilt, zoom: this.zoom, mirrored: this.cam.mirrored,
       luma: a.luma, clipped: a.clipped, touching, score: this.customTarget ? 100 : this.currentScore,
+      hasSubject, wasLocked: this.wasLocked,
     });
+    const g: Guidance = { ...raw, hints: raw.locked ? [] : this.hintStab.update(raw.hints, now) };
+    if (raw.locked) this.hintStab.reset();
     this.guidance = g;
 
     if (g.locked && !this.wasLocked) { lockSound(); vibrate(20); this.lockedSince = now; }
     if (!g.locked) this.lockedSince = 0;
     this.wasLocked = g.locked;
-    if (g.locked && settings.autoShutter && this.lockedSince && now - this.lockedSince > 700 && !this.capturing) {
+    if (g.locked && settings.autoShutter && this.lockedSince && now - this.lockedSince > 900 && !this.capturing) {
       this.lockedSince = 0;
       void this.shoot(true);
     }
     this.renderHints(g);
-    this.scoreEl.textContent = String(this.currentScore);
+    this.scoreEl.textContent = hasSubject ? String(this.currentScore) : '–';
     this.scoreEl.classList.toggle('good', g.locked);
     this.updateInfo();
   }
@@ -627,6 +687,11 @@ export class CameraView {
   }
 
   private renderHints(g: Guidance) {
+    // Nur neu zeichnen, wenn sich der Text ändert – sonst startet die Einblend-Animation
+    // bei jeder Analyse neu und die Hinweise flackern.
+    const key = g.locked ? `ok:${settings.autoShutter}` : g.hints.map((h) => h.text).join('|');
+    if (key === this.hintKey) return;
+    this.hintKey = key;
     if (g.locked) {
       this.hintsEl.replaceChildren(el('div', { class: 'hint ok' }, icon('check'), el('span', {}, settings.autoShutter ? 'Passt – löst gleich aus' : 'Passt – jetzt auslösen')));
       return;
@@ -654,9 +719,9 @@ export class CameraView {
     this.drawLevel(ctx, W, H);
     const s = this.source();
 
-    if (this.scanning && this.analysis?.horizon && this.analysis.horizon.confidence > 0.35 && this.level.roll === null) {
-      // erkannte Horizontlinie
-      const hz = this.analysis.horizon;
+    if (this.scanning && this.stableHorizon && this.level.roll === null) {
+      // erkannte (stabile) Horizontlinie
+      const hz = this.stableHorizon;
       const t = Math.tan((hz.angle * Math.PI) / 180) * (this.cam.width / this.cam.height);
       const a = this.toView({ x: 0, y: hz.y - 0.5 * t }, s), b = this.toView({ x: 1, y: hz.y + 0.5 * t }, s);
       ctx.save();
