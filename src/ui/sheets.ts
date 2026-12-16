@@ -69,6 +69,7 @@ export function settingsPanel(close: () => void, onChange: () => void): HTMLElem
 
     el('h3', {}, 'Aufnahme'),
     toggle('Automatisch auslösen, wenn der Rahmen einrastet', settings.autoShutter, (v) => save({ autoShutter: v })),
+    toggle('Beim Öffnen direkt nach Motiven suchen (Entdecken)', settings.autoExplore, (v) => save({ autoExplore: v })),
     toggle('Töne', settings.sound, (v) => save({ sound: v })),
     toggle('Frontkamera-Fotos spiegeln (wie im Sucher)', settings.mirrorFront, (v) => save({ mirrorFront: v })),
 

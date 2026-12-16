@@ -52,7 +52,7 @@ Beim ersten Start lädt die App einmal etwa 26 MB (Bilderkennung und Schriften).
 |---|---|
 | **Kamera** | Formate 3:4, 1:1, 4:5, 9:16, 16:9 · Raster (Drittel, Goldener Schnitt, Mittelkreuz, Diagonalen, Horizont) · Zoom per Tasten und Zwei-Finger-Geste · Objektivwahl · Front- und Rückkamera · Selbstauslöser 3/10 s · Display-Blitz · Film-Look live · Modus „Volle Auflösung“ über die iOS-Kamera |
 | **Komposition** | Gelber Vorschlagsrahmen · Erkennung von Person, Gesicht und Objekt, sonst Auffälligkeitskarte · Horizont aus dem Bild und Wasserwaage · Live-Hinweise · Punktzahl 0–100 · Einrast-Animation, Ton und optional Auto-Auslöser · Motiv antippen, um es zu verfolgen · eigenen Rahmen ziehen · Vorschlag für einen besseren Ausschnitt nach der Aufnahme |
-| **Entdecken ✦** | Sucht in der ganzen Szene nach lohnenden Motiven, auch kleinen, weit entfernten (Tiere, Menschen, Boote …) · schlägt einen schön komponierten Ausschnitt vor · Rahmen bleibt in der Szene verankert · Zielkreuz und Linie zeigen, wohin du schwenken sollst · **Zoom geht automatisch mit**, je genauer du zielst · Rahmen am Griff vergrößern/verkleinern oder verschieben · mehrere Vorschläge durchblättern · die KI prüft laufend nach, wo das Motiv ist |
+| **Entdecken ✦** | Startet automatisch beim Öffnen (abschaltbar in den Einstellungen) · sucht in der ganzen Szene nach lohnenden Motiven, auch kleinen, weit entfernten (Tiere, Menschen, Boote …), dazu Details großer Objekte und auffällige Farbflächen/Strukturen · schlägt einen schön komponierten Ausschnitt vor, der Name steht direkt am Rahmen (grüner Punkt = passt) · ruhige Statuszeile unter dem Sucher sagt, wohin du das Handy bewegen sollst · **Zoom startet erst, wenn du mittig zielst**, dann schnell und automatisch · Rahmen am Griff vergrößern/verkleinern oder verschieben, danach kurzer Countdown 2…1 · Licht-Kommentar (z. B. goldenes Licht, Gegenlicht, blaue Stunde) · mehrere Vorschläge durchblättern · die KI prüft laufend nach, wo das Motiv ist |
 | **Posen** | 35 Vorlagen (Einzelperson, Paar, Gruppe, Sitzen, Stehen, Urlaub) · halbtransparente Figur · Übereinstimmung in Prozent · eigene Pose aus einem Referenzfoto |
 | **Film-Looks** | 8 eigene Looks (Sommerkorn, Pfirsich, Dachboden, Kohle, Nachtfahrt, Sofort, Silber, Klar) mit Kurven, Split-Toning, Korn, Halation, Vignette und Weichzeichnung · Import von `.cube`-LUTs · Vorschaukacheln mit deinem eigenen Foto · Intensitätsregler |
 | **Editor** | Belichtung, Kontrast, Lichter, Tiefen, Wärme, Tönung, Sättigung, Korn, Vignette, Schärfe · Zuschneiden und Begradigen · nicht-destruktiv · Vorher/Nachher durch Gedrückthalten |
@@ -73,7 +73,7 @@ Beim ersten Start lädt die App einmal etwa 26 MB (Bilderkennung und Schriften).
 ```bash
 npm install
 npm run dev        # Entwicklungsserver (auf dem iPhone nur mit HTTPS nutzbar)
-npm test           # 66 Unit-Tests (Vitest)
+npm test           # 70 Unit-Tests (Vitest)
 npm run build      # Produktions-Build nach dist/
 npm run e2e        # Playwright-Test mit Fake-Kamera, Screenshots in e2e/out/
 npm run e2e:explore # Test für „Entdecken“ mit schwenkbarer Testkamera

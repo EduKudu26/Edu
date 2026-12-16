@@ -171,14 +171,73 @@ export function salientBox(map: SaliencyMap): { box: Rect; strength: number } | 
 }
 
 /** Mittlere Helligkeit und Anteil ausgebrannter Pixel. */
-export function exposureStats(img: Pixels): { luma: number; clipped: number } {
+export interface ExposureStats {
+  luma: number;
+  clipped: number;
+  /** mittlere Farbe 0..1 */
+  color: { r: number; g: number; b: number };
+  /** Helligkeit oberes Drittel / Bildmitte (für Gegenlicht) */
+  topLuma: number;
+  centerLuma: number;
+}
+
+export function exposureStats(img: Pixels): ExposureStats {
   const { width: w, height: h, data } = img;
   const n = w * h;
-  let s = 0, c = 0;
-  for (let i = 0; i < n; i++) {
-    const l = (0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2]) / 255;
-    s += l;
-    if (l > 0.97) c++;
+  let s = 0, c = 0, R = 0, G = 0, B = 0, top = 0, nt = 0, mid = 0, nm = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const r = data[i] / 255, g = data[i + 1] / 255, b = data[i + 2] / 255;
+      const l = 0.299 * r + 0.587 * g + 0.114 * b;
+      s += l; R += r; G += g; B += b;
+      if (l > 0.97) c++;
+      if (y < h / 3) { top += l; nt++; }
+      if (y > h * 0.3 && y < h * 0.7 && x > w * 0.3 && x < w * 0.7) { mid += l; nm++; }
+    }
   }
-  return { luma: s / n, clipped: c / n };
+  return {
+    luma: s / n, clipped: c / n, color: { r: R / n, g: G / n, b: B / n },
+    topLuma: nt ? top / nt : s / n, centerLuma: nm ? mid / nm : s / n,
+  };
+}
+
+/**
+ * Die auffälligsten zusammenhängenden Regionen (für Vorschläge ohne erkanntes
+ * Objekt), stärkste zuerst.
+ */
+export function salientRegions(map: SaliencyMap, max = 3): { box: Rect; strength: number }[] {
+  if (map.peak !== undefined && map.peak < MIN_PEAK) return [];
+  const { w, h, data } = map;
+  const n = w * h;
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += data[i];
+  mean /= n;
+  let varr = 0;
+  for (let i = 0; i < n; i++) varr += (data[i] - mean) ** 2;
+  const thr = Math.max(mean + 1.2 * Math.sqrt(varr / n), 0.12);
+  const label = new Int32Array(n).fill(-1);
+  const blobs: { mass: number; x0: number; y0: number; x1: number; y1: number }[] = [];
+  const stack: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (label[i] !== -1 || data[i] < thr) continue;
+    let mass = 0, x0 = w, y0 = h, x1 = 0, y1 = 0;
+    stack.push(i); label[i] = blobs.length;
+    while (stack.length) {
+      const j = stack.pop()!;
+      const x = j % w, y = (j / w) | 0;
+      mass += data[j];
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (const [q, ok] of [[j - 1, x > 0], [j + 1, x < w - 1], [j - w, y > 0], [j + w, y < h - 1]] as [number, boolean][]) {
+        if (ok && label[q] === -1 && data[q] >= thr) { label[q] = blobs.length; stack.push(q); }
+      }
+    }
+    blobs.push({ mass, x0, y0, x1, y1 });
+  }
+  const total = map.integral[map.integral.length - 1] || 1;
+  return blobs
+    .map((b) => ({ box: { x: b.x0 / w, y: b.y0 / h, w: (b.x1 - b.x0 + 1) / w, h: (b.y1 - b.y0 + 1) / h }, strength: b.mass / total }))
+    .filter((b) => b.strength >= 0.04 && b.box.w * b.box.h < 0.5 && b.box.w * b.box.h > 0.002)
+    .sort((a, b) => b.strength - a.strength)
+    .slice(0, max);
 }

@@ -3,9 +3,10 @@
 // Ausschnitt vor. Dazu: wie stark man zoomen muss und wie der Zoom beim
 // Zielen automatisch mitgeht.
 
-import { area, clamp, cropAt, maxCrop, type Point, type Rect } from '../core/geometry';
-import type { Analysis, Subject } from '../core/types';
-import { salientBox } from '../vision/saliency';
+import { area, clamp, coverage, cropAt, maxCrop, type Point, type Rect } from '../core/geometry';
+import type { Analysis, SaliencyMap, Subject } from '../core/types';
+import { salientRegions } from '../vision/saliency';
+import { colorAdjective } from './light';
 import { anchorFor, DEFAULT_WEIGHTS, scoreCrop, type GuideMode, type Scene, type Weights } from './scoring';
 
 /** Wie lohnend ist eine Objektklasse als Fotomotiv? (0..1) */
@@ -130,7 +131,8 @@ export function composeAround(scene: Scene, opts: DiscoverOptions): { crop: Rect
   const m = maxCrop(opts.aspect, opts.imgAspect);
   const minS = 1 / opts.maxZoom;
   // Startgröße: Motiv nimmt ca. 55 % der Höhe bzw. Breite ein
-  const fill = p.kind === 'person' ? 0.7 : 0.55;
+  // kleine Dinge mit etwas mehr Umgebung, damit das Bild nicht zu eng wird
+  const fill = p.kind === 'person' ? 0.7 : 0.5;
   const s0 = clamp(Math.max(p.box.w / m.w, p.box.h / m.h) / fill, minS, 1);
   const c = { x: p.box.x + p.box.w / 2, y: p.box.y + p.box.h / 2 };
   let best: { crop: Rect; score: number } | null = null;
@@ -154,31 +156,57 @@ export function composeAround(scene: Scene, opts: DiscoverOptions): { crop: Rect
 /**
  * Findet bis zu `max` lohnende Motive und liefert Vorschläge, beste zuerst.
  */
-export function discover(a: Pick<Analysis, 'subjects' | 'horizon' | 'saliency'>, opts: DiscoverOptions): Proposal[] {
+export function discover(a: Pick<Analysis, 'subjects' | 'horizon' | 'saliency' | 'thumb'>, opts: DiscoverOptions): Proposal[] {
   const m = maxCrop(opts.aspect, opts.imgAspect);
   let subjects = a.subjects.filter((s) => s.score >= 0.3 && interestOf(s) >= 0.2);
   // Gesichter, die in einer Person stecken, nicht doppelt
   subjects = subjects.filter((s) => s.kind !== 'face' || !subjects.some((o) => o.kind === 'person'
     && s.box.x >= o.box.x - 0.01 && s.box.x + s.box.w <= o.box.x + o.box.w + 0.01));
-  if (!subjects.length && a.saliency) {
-    const sb = salientBox(a.saliency);
-    if (sb && area(sb.box) < 0.5) subjects = [{ box: sb.box, kind: 'saliency', label: 'Motiv', score: sb.strength }];
-  }
   const proposals: Proposal[] = [];
-  for (const c of clusterSubjects(subjects)) {
-    const scene = sceneFor(c, subjects, a, opts.imgAspect);
+  // Starker Zoom macht Fotos unscharf – bis 4× ohne Abzug, darüber zunehmend
+  const zoomPenalty = (z: number) => (z <= 4 ? 1 : Math.max(0.45, 1 - (z - 4) * 0.12));
+  const push = (scene: Scene, label: string, interest: number, conf: number, cats: Set<string>, members: number, subject: Rect) => {
     const { crop, score } = composeAround(scene, opts);
     const zoom = m.w / crop.w;
-    // Was groß genug ist, um ohne Zoom zu wirken, ist kein „Entdecken“ – leicht abwerten
+    // Was ohne Zoom schon wirkt, ist kein „Entdecken“ – leicht abwerten
     const wholeFrame = zoom < 1.15 ? 0.85 : 1;
-    // Sehr kleine Motive (am Zoom-Anschlag) werden etwas abgewertet
-    const tooSmall = Math.max(c.box.w / m.w, c.box.h / m.h) * opts.maxZoom < 0.25 ? 0.75 : 1;
-    const rank = (score / 100) * c.interest * (0.6 + 0.4 * c.score) * wholeFrame * tooSmall;
-    // Tiere werden beim Wiederfinden oft verwechselt (Hund ↔ Katze) – alle Tiere zählen
+    const rank = (score / 100) * interest * (0.6 + 0.4 * conf) * wholeFrame * zoomPenalty(zoom);
+    proposals.push({ crop, zoom, label, score, rank, subject, categories: [...cats], members });
+  };
+
+  // 1) Erkannte Motive (einzeln oder als Gruppe)
+  for (const c of clusterSubjects(subjects)) {
     const cats = new Set(c.members.map((x) => x.category ?? x.kind));
+    // Tiere werden beim Wiederfinden oft verwechselt (Hund ↔ Katze) – alle Tiere zählen
     if ([...cats].some((k) => ANIMALS.has(k))) ANIMALS.forEach((k) => cats.add(k));
-    proposals.push({ crop, zoom, label: c.label, score, rank, subject: c.box, categories: [...cats], members: c.members.length });
+    push(sceneFor(c, subjects, a, opts.imgAspect), c.label, c.interest, c.score, cats, c.members.length, c.box);
+
+    // 2) Große Objekte: zusätzlich ein Detail (Scheinwerfer, Rad, Blüte …)
+    const big = c.members.length === 1 && c.members[0].kind === 'object' && area(c.box) > 0.12;
+    if (big && a.saliency) {
+      const peak = salientPeak(a.saliency, c.box);
+      if (peak) {
+        const dw = c.box.w * 0.32, dh = c.box.h * 0.32;
+        const box = { x: peak.x - dw / 2, y: peak.y - dh / 2, w: dw, h: dh };
+        const detail: Subject = { box, kind: 'object', label: `${c.label}-Detail`, score: c.score, category: c.members[0].category };
+        const sc = sceneFor({ ...c, box, members: [detail], label: detail.label }, subjects, a, opts.imgAspect);
+        push(sc, detail.label, c.interest * 0.85, c.score, new Set(), 1, box);
+      }
+    }
   }
+
+  // 3) Auffällige Bereiche ohne erkanntes Objekt (Strukturen, Farben, Licht)
+  if (a.saliency) {
+    for (const r of salientRegions(a.saliency, 3)) {
+      if (subjects.some((s) => coverage(r.box, s.box) > 0.5 || coverage(s.box, r.box) > 0.6)) continue;
+      const adj = a.thumb ? colorAdjective(a.thumb, r.box) : '';
+      const label = adj ? `${adj} Detail` : 'Detail';
+      const s: Subject = { box: r.box, kind: 'saliency', label, score: Math.min(1, r.strength * 3) };
+      const c: Cluster = { box: r.box, members: [s], label, interest: 0.45, score: s.score, facing: 0 };
+      push(sceneFor(c, subjects, a, opts.imgAspect), label, 0.45, s.score, new Set(), 1, r.box);
+    }
+  }
+
   proposals.sort((x, y) => y.rank - x.rank);
   // Fast gleiche Vorschläge nur einmal
   const out: Proposal[] = [];
@@ -188,6 +216,25 @@ export function discover(a: Pick<Analysis, 'subjects' | 'horizon' | 'saliency'>,
     if (out.length >= (opts.max ?? 4)) break;
   }
   return out;
+}
+
+/** Hellster Punkt der Auffälligkeitskarte innerhalb eines Bereichs. */
+function salientPeak(map: SaliencyMap, r: Rect): Point | null {
+  let best = -1, bx = 0, by = 0;
+  const x0 = Math.floor(r.x * map.w), x1 = Math.ceil((r.x + r.w) * map.w);
+  const y0 = Math.floor(r.y * map.h), y1 = Math.ceil((r.y + r.h) * map.h);
+  for (let y = Math.max(0, y0); y < Math.min(map.h, y1); y++) {
+    for (let x = Math.max(0, x0); x < Math.min(map.w, x1); x++) {
+      // leicht geglättet: 3×3-Nachbarschaft
+      let v = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const yy = Math.min(map.h - 1, Math.max(0, y + dy)), xx = Math.min(map.w - 1, Math.max(0, x + dx));
+        v += map.data[yy * map.w + xx];
+      }
+      if (v > best) { best = v; bx = x; by = y; }
+    }
+  }
+  return best > 0 ? { x: (bx + 0.5) / map.w, y: (by + 0.5) / map.h } : null;
 }
 
 function overlapRatio(a: Rect, b: Rect): number {

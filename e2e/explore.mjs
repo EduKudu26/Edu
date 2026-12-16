@@ -68,7 +68,7 @@ try {
   await waitFor(async () => (await state()).camera.w > 0);
   await waitFor(() => page.evaluate(() => window.__vision?.state === 'ready'), 60000);
 
-  await page.click('.mode-btn:has-text("Entdecken")');
+  // „Entdecken“ startet beim Öffnen der Kamera von selbst
   const found = await waitFor(async () => { const s = await state(); return s.explore?.phase === 'aim' || s.explore?.phase === 'empty' ? s : null; }, 30000);
   const ex = found?.explore;
   check('Motivsuche findet den kleinen Hund', ex?.phase === 'aim' && /Hund|Tier/.test(ex.label ?? ''),
@@ -76,7 +76,8 @@ try {
   check('Vorschlag braucht deutlichen Zoom', (ex?.proposals?.[0]?.zoom ?? 0) > 2.5, `${ex?.proposals?.[0]?.zoom}×`);
   await page.waitForTimeout(1200);
   const s1 = await state();
-  check('Hinweis zum Anpeilen', /Rahmen|Kreuz|Zoomt/.test(s1.explore?.hint ?? ''), s1.explore?.hint);
+  check('Statuszeile sagt, wohin', /Handy .*bewegen/.test(s1.explore?.hint ?? ''), s1.explore?.hint);
+  check('Noch kein Zoom, solange nicht angepeilt', s1.zoom < 1.15, `Zoom ${s1.zoom.toFixed(2)}×`);
   await page.screenshot({ path: `${OUT}/13-entdecken.png` });
 
   // Rahmen am Griff vergrößern (vor dem Schwenken, Zoom 1×)
@@ -91,7 +92,9 @@ try {
     await page.mouse.move(h.x + (h.x - c.x) * 0.3, h.y + (h.y - c.y) * 0.3, { steps: 6 }); await page.mouse.up();
     const s1 = await state();
     check('Rahmen lässt sich am Griff vergrößern', s1.explore.target.w > tb.w * 1.1, `${tb.w.toFixed(3)} → ${s1.explore.target.w.toFixed(3)}`);
-    await page.waitForTimeout(400);
+    const cd = await page.evaluate(() => { const c = document.querySelector('.countdown'); return c && !c.hidden ? c.textContent : null; });
+    check('Countdown nach dem Loslassen', cd === '2' || cd === '1', `zeigt ${cd}`);
+    await page.waitForTimeout(1800);
   }
 
   // Kamera langsam zum Vorschlag schwenken → Rahmen wandert mit, Auto-Zoom zieht nach
@@ -109,6 +112,25 @@ try {
   check('Auto-Zoom zoomt beim Schwenken heran', s2.zoom > 2, `Zoom ${s2.zoom.toFixed(2)}×`);
   check('Rahmen rastet ein', !!locked, s2.explore?.hint);
   await page.screenshot({ path: `${OUT}/14-entdecken-eingerastet.png` });
+  // Zurückschwenken → Zoom geht wieder raus, Rahmen bleibt auf dem Motiv
+  for (let i = 1; i <= 25; i++) {
+    const f = 1 - i / 25;
+    await page.evaluate(([x, y]) => { window.__pan = { x, y }; }, [goal.x * f, goal.y * f]);
+    await page.waitForTimeout(90);
+  }
+  const back = await waitFor(async () => { const s = await state(); return s.zoom < 1.3 ? s : null; }, 8000);
+  const s4 = back ?? await state();
+  const t4 = s4.explore.target, p0 = st.explore.target;
+  check('Beim Wegschwenken zoomt es wieder raus', !!back, `Zoom ${s4.zoom.toFixed(2)}×`);
+  check('Rahmen bleibt auf dem Motiv', Math.abs(t4.x + t4.w / 2 - (p0.x + p0.w / 2)) < 0.03 && Math.abs(t4.y + t4.h / 2 - (p0.y + p0.h / 2)) < 0.03,
+    `Abweichung ${(t4.x + t4.w / 2 - (p0.x + p0.w / 2)).toFixed(3)}, ${(t4.y + t4.h / 2 - (p0.y + p0.h / 2)).toFixed(3)}`);
+  // wieder hin und auslösen
+  for (let i = 1; i <= 30; i++) {
+    const f = i / 30, e = f * f * (3 - 2 * f);
+    await page.evaluate(([x, y]) => { window.__pan = { x, y }; }, [goal.x * e, goal.y * e]);
+    await page.waitForTimeout(90);
+  }
+  await waitFor(async () => (await state()).explore?.locked, 10000);
   // Auslösen → Foto im Editor
   await page.click('button.shutter');
   const inEditor = await waitFor(() => page.evaluate(() => !!window.__motiv.editor?.debugState()?.id), 15000);

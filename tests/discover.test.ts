@@ -77,3 +77,43 @@ describe('Kacheln', () => {
     expect(m[0].score).toBe(0.7);
   });
 });
+
+import { colorAdjective, lightComment } from '../src/composition/light';
+import { computeSaliency } from '../src/vision/saliency';
+
+describe('Details und Licht', () => {
+  test('großes Auto bekommt zusätzlich einen Detail-Vorschlag', () => {
+    const W = 64, H = 64, d = new Uint8ClampedArray(W * H * 4).fill(120);
+    // heller Fleck (Scheinwerfer) im Auto
+    for (let y = 40; y < 46; y++) for (let x = 20; x < 28; x++) { const i = (y * W + x) * 4; d[i] = 255; d[i + 1] = 250; d[i + 2] = 230; }
+    for (let i = 3; i < d.length; i += 4) d[i] = 255;
+    const sal = computeSaliency({ width: W, height: H, data: d });
+    const car: Subject = { box: { x: 0.15, y: 0.45, w: 0.7, h: 0.35 }, kind: 'object', label: 'Auto', category: 'car', score: 0.9 };
+    const p = discover({ subjects: [car], horizon: null, saliency: sal }, { aspect: 3 / 4, imgAspect: 1, maxZoom: 5 });
+    expect(p.some((x) => x.label === 'Auto-Detail')).toBe(true);
+  });
+
+  test('ohne erkanntes Objekt: auffälliger Bereich mit Farbname', () => {
+    const W = 64, H = 64, d = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) { d[i * 4] = 90; d[i * 4 + 1] = 110; d[i * 4 + 2] = 130; d[i * 4 + 3] = 255; }
+    for (let y = 20; y < 32; y++) for (let x = 36; x < 46; x++) { const i = (y * W + x) * 4; d[i] = 220; d[i + 1] = 30; d[i + 2] = 30; }
+    const sal = computeSaliency({ width: W, height: H, data: d });
+    const p = discover({ subjects: [], horizon: null, saliency: sal, thumb: { w: W, h: H, data: d } }, { aspect: 3 / 4, imgAspect: 1, maxZoom: 5 });
+    expect(p[0]?.label).toBe('Rotes Detail');
+  });
+
+  test('Farbnamen', () => {
+    const one = (r: number, g: number, b: number) => ({ w: 1, h: 1, data: new Uint8ClampedArray([r, g, b, 255]) });
+    const all = { x: 0, y: 0, w: 1, h: 1 };
+    expect(colorAdjective(one(30, 80, 210), all)).toBe('Blaues');
+    expect(colorAdjective(one(240, 240, 240), all)).toBe('Helles');
+    expect(colorAdjective(one(230, 140, 20), all)).toBe('Oranges');
+  });
+
+  test('Licht-Kommentare', () => {
+    expect(lightComment({ luma: 0.45, clipped: 0.01, color: { r: 0.7, g: 0.45, b: 0.3 }, topLuma: 0.5, centerLuma: 0.45 })).toMatch(/Goldenes Licht/);
+    expect(lightComment({ luma: 0.22, clipped: 0, color: { r: 0.15, g: 0.2, b: 0.3 }, topLuma: 0.25, centerLuma: 0.2 })).toMatch(/Blaue Stunde/);
+    expect(lightComment({ luma: 0.5, clipped: 0.1, color: { r: 0.5, g: 0.5, b: 0.5 }, topLuma: 0.85, centerLuma: 0.4 })).toMatch(/Gegenlicht/);
+    expect(lightComment({ luma: 0.5, clipped: 0.01, color: { r: 0.5, g: 0.5, b: 0.5 }, topLuma: 0.5, centerLuma: 0.5 })).toBeNull();
+  });
+});

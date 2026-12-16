@@ -23,14 +23,19 @@ export interface AnalyzeOptions {
 
 /** Deutsche Bezeichnungen für häufige Objektklassen */
 const LABELS: Record<string, string> = {
-  person: 'Person', dog: 'Hund', cat: 'Katze', car: 'Auto', bicycle: 'Fahrrad', motorcycle: 'Motorrad',
-  bird: 'Vogel', horse: 'Pferd', boat: 'Boot', cup: 'Tasse', bottle: 'Flasche', 'wine glass': 'Glas',
-  chair: 'Stuhl', bench: 'Bank', couch: 'Sofa', 'potted plant': 'Pflanze', bowl: 'Schüssel', cake: 'Kuchen',
-  pizza: 'Pizza', donut: 'Donut', sandwich: 'Sandwich', banana: 'Banane', apple: 'Apfel', orange: 'Orange',
-  book: 'Buch', clock: 'Uhr', vase: 'Vase', umbrella: 'Schirm', handbag: 'Tasche', backpack: 'Rucksack',
-  'teddy bear': 'Teddy', laptop: 'Laptop', 'cell phone': 'Handy', bus: 'Bus', train: 'Zug', airplane: 'Flugzeug',
-  truck: 'Lkw', sheep: 'Schaf', cow: 'Kuh', elephant: 'Elefant', giraffe: 'Giraffe', surfboard: 'Surfbrett',
-  'dining table': 'Tisch', bed: 'Bett', tv: 'Fernseher', kite: 'Drachen', 'sports ball': 'Ball',
+  person: 'Person', bicycle: 'Fahrrad', car: 'Auto', motorcycle: 'Motorrad', airplane: 'Flugzeug', bus: 'Bus',
+  train: 'Zug', truck: 'Lkw', boat: 'Boot', 'traffic light': 'Ampel', 'fire hydrant': 'Hydrant', 'stop sign': 'Stoppschild',
+  'parking meter': 'Parkuhr', bench: 'Bank', bird: 'Vogel', cat: 'Katze', dog: 'Hund', horse: 'Pferd', sheep: 'Schaf',
+  cow: 'Kuh', elephant: 'Elefant', bear: 'Bär', zebra: 'Zebra', giraffe: 'Giraffe', backpack: 'Rucksack', umbrella: 'Schirm',
+  handbag: 'Tasche', tie: 'Krawatte', suitcase: 'Koffer', frisbee: 'Frisbee', skis: 'Ski', snowboard: 'Snowboard',
+  'sports ball': 'Ball', kite: 'Drachen', 'baseball bat': 'Schläger', 'baseball glove': 'Handschuh', skateboard: 'Skateboard',
+  surfboard: 'Surfbrett', 'tennis racket': 'Tennisschläger', bottle: 'Flasche', 'wine glass': 'Weinglas', cup: 'Tasse',
+  fork: 'Gabel', knife: 'Messer', spoon: 'Löffel', bowl: 'Schüssel', banana: 'Banane', apple: 'Apfel', sandwich: 'Sandwich',
+  orange: 'Orange', broccoli: 'Brokkoli', carrot: 'Karotte', 'hot dog': 'Hotdog', pizza: 'Pizza', donut: 'Donut', cake: 'Kuchen',
+  chair: 'Stuhl', couch: 'Sofa', 'potted plant': 'Pflanze', bed: 'Bett', 'dining table': 'Tisch', toilet: 'Toilette', tv: 'Fernseher',
+  laptop: 'Laptop', mouse: 'Maus', remote: 'Fernbedienung', keyboard: 'Tastatur', 'cell phone': 'Handy', microwave: 'Mikrowelle',
+  oven: 'Ofen', toaster: 'Toaster', sink: 'Spüle', refrigerator: 'Kühlschrank', book: 'Buch', clock: 'Uhr', vase: 'Vase',
+  scissors: 'Schere', 'teddy bear': 'Teddy', 'hair drier': 'Föhn', toothbrush: 'Zahnbürste',
 };
 /** Klassen, die als Hauptmotiv nicht taugen (zu groß/Hintergrund) */
 const IGNORE = new Set(['dining table', 'bed', 'couch', 'bench', 'tv', 'refrigerator', 'oven', 'sink', 'toilet']);
@@ -106,7 +111,7 @@ export class VisionCore {
       out.push({
         box: { x: bb.originX / W, y: bb.originY / H, w: bb.width / W, h: bb.height / H },
         kind: c.categoryName === 'person' ? 'person' : 'object',
-        label: LABELS[c.categoryName] ?? 'Objekt',
+        label: LABELS[c.categoryName] ?? 'Motiv',
         category: c.categoryName,
         score: c.score,
       });
@@ -161,6 +166,8 @@ export class VisionCore {
     const saliency = computeSaliency(small);
     const horizon = detectHorizon(mid);
     const ex = exposureStats(small);
+    const thumbPx = downsample(img, 32);
+    const thumb = { w: thumbPx.width, h: thumbPx.height, data: new Uint8ClampedArray(thumbPx.data) };
 
     let personMask: Analysis['personMask'] = null;
     if (o.segment) {
@@ -179,6 +186,7 @@ export class VisionCore {
     return {
       width: W, height: H, subjects, poses, horizon, saliency,
       luma: ex.luma, clipped: ex.clipped, time: performance.now(), personMask,
+      color: ex.color, topLuma: ex.topLuma, centerLuma: ex.centerLuma, thumb,
     };
   }
 }

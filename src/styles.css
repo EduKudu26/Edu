@@ -257,3 +257,19 @@ input[type="range"]::-moz-range-thumb { width: 22px; height: 22px; border-radius
 .ex-label b { color: var(--accent); font-weight: 700; }
 .ex-label small { opacity: 0.65; font-size: 12px; }
 .finder.exploring .info-badge { display: none; }
+
+/* Statuszeile unter dem Sucher (statt Kästen über dem Bild) */
+.hints.status-line {
+  position: static; min-height: 26px; padding: 6px 16px 0; display: flex; flex-direction: row; flex-wrap: wrap;
+  justify-content: center; align-items: center; gap: 4px 12px; pointer-events: none;
+}
+.status-line .hint {
+  background: none; color: var(--ink); padding: 0; font-size: 13.5px; font-weight: 600; border-radius: 0;
+  -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none; gap: 5px; animation: statusIn 0.2s ease-out;
+}
+.status-line .hint .icon { color: #b8900b; width: 16px; height: 16px; }
+.status-line .hint.secondary { color: var(--ink-2); font-weight: 500; font-size: 13px; opacity: 1; }
+.status-line .hint.ok { background: none; color: #2f8f5b; }
+.status-line .hint.ok .icon { color: #2f8f5b; }
+@keyframes statusIn { from { opacity: 0; } }
+.countdown.mini { place-items: start center; padding-top: 18px; font-size: 54px; }

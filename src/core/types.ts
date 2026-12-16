@@ -35,6 +35,8 @@ export interface SaliencyMap {
   peak?: number;
 }
 
+export interface Thumb { w: number; h: number; data: Uint8ClampedArray }
+
 export interface Analysis {
   /** Pixelgröße des analysierten Bildes */
   width: number;
@@ -51,4 +53,11 @@ export interface Analysis {
   time: number;
   /** Maske der Personensegmentierung (nur beim Scan), w*h Werte 0..1 */
   personMask?: { w: number; h: number; data: Float32Array } | null;
+  /** mittlere Farbe 0..1 */
+  color?: { r: number; g: number; b: number };
+  /** Helligkeit oberes Drittel bzw. Bildmitte */
+  topLuma?: number;
+  centerLuma?: number;
+  /** Mini-Farbbild (ca. 32 px) für Farbnamen von Regionen */
+  thumb?: Thumb;
 }

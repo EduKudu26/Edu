@@ -17,6 +17,8 @@ export interface Settings {
   weights: Weights;
   sound: boolean;
   autoShutter: boolean;
+  /** Beim Öffnen der Kamera direkt „Entdecken“ starten */
+  autoExplore: boolean;
   mirrorFront: boolean;
   liveLook: string | null;
   levelInvert: boolean;
@@ -37,6 +39,7 @@ const DEFAULTS: Settings = {
   weights: { ...DEFAULT_WEIGHTS },
   sound: true,
   autoShutter: false,
+  autoExplore: true,
   mirrorFront: true,
   liveLook: null,
   levelInvert: false,
